@@ -281,5 +281,173 @@ void main() {
       expect(result.isValid, isFalse);
       expect(result.errors.any((e) => e.type == BackupValidationErrorType.contentCountMismatch), isTrue);
     });
+
+    test('13. Tolerated missing attachment allows automatic backup validation to pass Stage 7', () async {
+      final now = DateTime.now().toUtc();
+      final folder = Folder(id: 'f_test', name: 'Test', createdAt: now);
+      final noteWithMissingAtt = Note(
+        id: 'n_missing_att',
+        title: 'Missing Att Note',
+        content: 'Ref: ![Photo](attachment://tolerated_missing.jpg)',
+        attachments: const [
+          {'id': 'att_1', 'path': 'attachment://tolerated_missing.jpg'}
+        ],
+        tags: const [],
+        folderId: 'f_test',
+        createdAt: now,
+        updatedAt: now,
+        colorValue: 0xFFFFFFFF,
+      );
+      final task = TaskItem(
+        id: 't_test',
+        title: 'Task',
+        dueDate: now,
+        priority: 'None',
+        status: TaskStatus.waiting,
+        folderId: 'f_test',
+        createdAt: now,
+        updatedAt: now,
+      );
+
+      final foldersJson = BackupSerializer.serializeFolders([folder]);
+      final notesJson = BackupSerializer.serializeNotes([noteWithMissingAtt]);
+      final tasksJson = BackupSerializer.serializeTasks([task]);
+
+      final checksumsMap = <String, String>{
+        BackupFormat.notesDataFileName: BackupIntegrity.sha256String(notesJson),
+        BackupFormat.foldersDataFileName: BackupIntegrity.sha256String(foldersJson),
+        BackupFormat.tasksDataFileName: BackupIntegrity.sha256String(tasksJson),
+      };
+
+      final manifestObj = BackupManifest(
+        formatVersion: 1,
+        backupId: 'bkp_tolerated_001',
+        createdAt: now,
+        databaseSchemaVersion: 18,
+        identity: BackupManifestIdentity(
+          provider: 'google',
+          providerUserIdHash: BackupIntegrity.sha256String('112233445566778899'),
+          email: 'user@example.com',
+        ),
+        contents: BackupContentCounts(
+          folders: 1,
+          notes: 1,
+          tasks: 1,
+          attachments: 0,
+        ),
+        checksums: checksumsMap,
+      );
+
+      checksumsMap['manifest'] = manifestObj.computeManifestChecksum();
+
+      final finalManifestObj = BackupManifest(
+        formatVersion: 1,
+        backupId: manifestObj.backupId,
+        createdAt: manifestObj.createdAt,
+        databaseSchemaVersion: manifestObj.databaseSchemaVersion,
+        identity: manifestObj.identity,
+        contents: manifestObj.contents,
+        checksums: checksumsMap,
+      );
+
+      final entries = <String, List<int>>{
+        BackupFormat.manifestFileName: utf8.encode(finalManifestObj.toJsonString()),
+        BackupFormat.foldersDataFileName: utf8.encode(foldersJson),
+        BackupFormat.notesDataFileName: utf8.encode(notesJson),
+        BackupFormat.tasksDataFileName: utf8.encode(tasksJson),
+      };
+
+      final archiveInput = BackupArchiveInput(entries);
+
+      // Without toleratedMissingAttachments, Stage 7 must reject it
+      final strictResult = await BackupValidator.validate(archiveInput: archiveInput);
+      expect(strictResult.isValid, isFalse);
+      expect(strictResult.errors.any((e) => e.type == BackupValidationErrorType.invalidAttachmentReference), isTrue);
+
+      // With toleratedMissingAttachments containing the skipped file, Stage 7 passes
+      final toleratedResult = await BackupValidator.validate(
+        archiveInput: archiveInput,
+        toleratedMissingAttachments: {'tolerated_missing.jpg'},
+      );
+      expect(toleratedResult.isValid, isTrue);
+      expect(toleratedResult.errors.isEmpty, isTrue);
+    });
+
+    test('14. Unknown dangling attachment is rejected even if other attachments are tolerated', () async {
+      final now = DateTime.now().toUtc();
+      final folder = Folder(id: 'f_test', name: 'Test', createdAt: now);
+      final noteWithUnknownDangling = Note(
+        id: 'n_dangling',
+        title: 'Dangling Note',
+        content: 'Dangling: ![Missing](attachment://unknown_missing.jpg)',
+        attachments: const [
+          {'id': 'att_1', 'path': 'attachment://unknown_missing.jpg'}
+        ],
+        tags: const [],
+        folderId: 'f_test',
+        createdAt: now,
+        updatedAt: now,
+        colorValue: 0xFFFFFFFF,
+      );
+
+      final foldersJson = BackupSerializer.serializeFolders([folder]);
+      final notesJson = BackupSerializer.serializeNotes([noteWithUnknownDangling]);
+      final tasksJson = BackupSerializer.serializeTasks([]);
+
+      final checksumsMap = <String, String>{
+        BackupFormat.notesDataFileName: BackupIntegrity.sha256String(notesJson),
+        BackupFormat.foldersDataFileName: BackupIntegrity.sha256String(foldersJson),
+        BackupFormat.tasksDataFileName: BackupIntegrity.sha256String(tasksJson),
+      };
+
+      final manifestObj = BackupManifest(
+        formatVersion: 1,
+        backupId: 'bkp_dangling_001',
+        createdAt: now,
+        databaseSchemaVersion: 18,
+        identity: BackupManifestIdentity(
+          provider: 'google',
+          providerUserIdHash: BackupIntegrity.sha256String('112233445566778899'),
+          email: 'user@example.com',
+        ),
+        contents: BackupContentCounts(
+          folders: 1,
+          notes: 1,
+          tasks: 0,
+          attachments: 0,
+        ),
+        checksums: checksumsMap,
+      );
+
+      checksumsMap['manifest'] = manifestObj.computeManifestChecksum();
+
+      final finalManifestObj = BackupManifest(
+        formatVersion: 1,
+        backupId: manifestObj.backupId,
+        createdAt: manifestObj.createdAt,
+        databaseSchemaVersion: manifestObj.databaseSchemaVersion,
+        identity: manifestObj.identity,
+        contents: manifestObj.contents,
+        checksums: checksumsMap,
+      );
+
+      final entries = <String, List<int>>{
+        BackupFormat.manifestFileName: utf8.encode(finalManifestObj.toJsonString()),
+        BackupFormat.foldersDataFileName: utf8.encode(foldersJson),
+        BackupFormat.notesDataFileName: utf8.encode(notesJson),
+        BackupFormat.tasksDataFileName: utf8.encode(tasksJson),
+      };
+
+      final archiveInput = BackupArchiveInput(entries);
+
+      // Tolerated set contains another file, NOT unknown_missing.jpg
+      final result = await BackupValidator.validate(
+        archiveInput: archiveInput,
+        toleratedMissingAttachments: {'some_other_file.jpg'},
+      );
+
+      expect(result.isValid, isFalse);
+      expect(result.errors.any((e) => e.type == BackupValidationErrorType.invalidAttachmentReference), isTrue);
+    });
   });
 }

@@ -1,5 +1,5 @@
-import 'dart:io';
 import 'package:flutter/material.dart';
+import 'attachment_image_provider.dart';
 
 class NewImageWidget extends StatefulWidget {
   final String imagePath;
@@ -40,29 +40,11 @@ class _NewImageWidgetState extends State<NewImageWidget> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final isDark = theme.brightness == Brightness.dark;
-    final isFile = !widget.imagePath.startsWith('http://') &&
-        !widget.imagePath.startsWith('https://');
 
     final double screenWidth = MediaQuery.of(context).size.width;
     final double maxWidth = (screenWidth - 48.0).clamp(100.0, 720.0);
     final double currentWidth =
         (widget.width ?? maxWidth).clamp(150.0, maxWidth);
-
-    ImageProvider imageProvider;
-    if (isFile) {
-      String cleanPath = widget.imagePath;
-      if (cleanPath.startsWith('file://')) {
-        cleanPath = cleanPath.substring(7);
-      }
-      if (cleanPath.startsWith('/') &&
-          cleanPath.length > 2 &&
-          cleanPath[2] == ':') {
-        cleanPath = cleanPath.substring(1);
-      }
-      imageProvider = FileImage(File(cleanPath));
-    } else {
-      imageProvider = NetworkImage(widget.imagePath);
-    }
 
     return Container(
       margin: const EdgeInsets.symmetric(vertical: 8.0),
@@ -96,42 +78,49 @@ class _NewImageWidgetState extends State<NewImageWidget> {
                   ),
                 ],
               ),
-              child: ClipRRect(
-                borderRadius: BorderRadius.circular(11),
-                child: Image(
-                  image: imageProvider,
+              child: AttachmentUriImageBuilder(
+                imagePath: widget.imagePath,
+                loadingBuilder: (_) => SizedBox(
                   width: currentWidth,
-                  fit: BoxFit.contain,
-                  errorBuilder: (context, error, stackTrace) {
-                    return Container(
-                      width: currentWidth,
-                      height: 150,
-                      color: isDark
-                          ? const Color(0xFF3A3A3C)
-                          : theme.colorScheme.surfaceContainerHighest,
-                      child: Column(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: [
-                          Icon(
-                            Icons.broken_image_outlined,
-                            size: 40,
-                            color:
-                                isDark ? const Color(0xFF8E8E93) : Colors.grey,
-                          ),
-                          const SizedBox(height: 4),
-                          Text(
-                            "Error loading image",
-                            style: TextStyle(
-                              fontSize: 12,
-                              color: isDark
-                                  ? const Color(0xFF8E8E93)
-                                  : Colors.grey,
+                  height: 150,
+                ),
+                builder: (context, imageProvider) => ClipRRect(
+                  borderRadius: BorderRadius.circular(11),
+                  child: Image(
+                    image: imageProvider,
+                    width: currentWidth,
+                    fit: BoxFit.contain,
+                    errorBuilder: (context, error, stackTrace) {
+                      return Container(
+                        width: currentWidth,
+                        height: 150,
+                        color: isDark
+                            ? const Color(0xFF3A3A3C)
+                            : theme.colorScheme.surfaceContainerHighest,
+                        child: Column(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            Icon(
+                              Icons.broken_image_outlined,
+                              size: 40,
+                              color:
+                                  isDark ? const Color(0xFF8E8E93) : Colors.grey,
                             ),
-                          ),
-                        ],
-                      ),
-                    );
-                  },
+                            const SizedBox(height: 4),
+                            Text(
+                              "Error loading image",
+                              style: TextStyle(
+                                fontSize: 12,
+                                color: isDark
+                                    ? const Color(0xFF8E8E93)
+                                    : Colors.grey,
+                              ),
+                            ),
+                          ],
+                        ),
+                      );
+                    },
+                  ),
                 ),
               ),
             ),

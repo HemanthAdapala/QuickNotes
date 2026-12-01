@@ -20,6 +20,7 @@ class RemoteBackupMetadata {
   final int attachmentCount;
   final String providerUserIdHash;
   final String sha256Checksum;
+  final String? backupType;
 
   const RemoteBackupMetadata({
     required this.remoteFileId,
@@ -37,7 +38,11 @@ class RemoteBackupMetadata {
     required this.attachmentCount,
     required this.providerUserIdHash,
     required this.sha256Checksum,
+    this.backupType,
   });
+
+  /// Whether this remote backup was created as an automated snapshot.
+  bool get isAutomatic => backupType == 'automatic';
 
   Map<String, dynamic> toJson() {
     return {
@@ -56,6 +61,7 @@ class RemoteBackupMetadata {
       'remoteFileId': remoteFileId,
       'sha256Checksum': sha256Checksum,
       'taskCount': taskCount,
+      if (backupType != null) 'backupType': backupType,
     };
   }
 
@@ -78,6 +84,7 @@ class RemoteBackupMetadata {
       attachmentCount: (map['attachmentCount'] as num).toInt(),
       providerUserIdHash: map['providerUserIdHash'] as String,
       sha256Checksum: map['sha256Checksum'] as String,
+      backupType: map['backupType'] as String?,
     );
   }
 

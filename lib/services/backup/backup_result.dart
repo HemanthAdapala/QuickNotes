@@ -13,6 +13,9 @@ class BackupResult {
   final int attachmentCount;
   final BackupValidationResult? validationResult;
   final String? error;
+  final List<String> skippedAttachments;
+  final int lockedNoteCount;
+  final List<String> warnings;
 
   const BackupResult({
     required this.success,
@@ -26,16 +29,28 @@ class BackupResult {
     this.attachmentCount = 0,
     this.validationResult,
     this.error,
+    this.skippedAttachments = const [],
+    this.lockedNoteCount = 0,
+    this.warnings = const [],
   });
+
+  bool get hasSkippedAttachments => skippedAttachments.isNotEmpty;
+  bool get hasWarnings => warnings.isNotEmpty;
 
   factory BackupResult.failure({
     required String error,
     BackupValidationResult? validationResult,
+    List<String> skippedAttachments = const [],
+    int lockedNoteCount = 0,
+    List<String> warnings = const [],
   }) {
     return BackupResult(
       success: false,
       error: error,
       validationResult: validationResult,
+      skippedAttachments: skippedAttachments,
+      lockedNoteCount: lockedNoteCount,
+      warnings: warnings,
     );
   }
 
@@ -49,6 +64,9 @@ class BackupResult {
     required int taskCount,
     required int attachmentCount,
     required BackupValidationResult validationResult,
+    List<String> skippedAttachments = const [],
+    int lockedNoteCount = 0,
+    List<String> warnings = const [],
   }) {
     return BackupResult(
       success: true,
@@ -61,6 +79,9 @@ class BackupResult {
       taskCount: taskCount,
       attachmentCount: attachmentCount,
       validationResult: validationResult,
+      skippedAttachments: skippedAttachments,
+      lockedNoteCount: lockedNoteCount,
+      warnings: warnings,
     );
   }
 }

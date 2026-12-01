@@ -5,6 +5,7 @@
     <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="com.android.vending.BILLING" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
     <application
         android:label="Quick Notes"
@@ -112,6 +113,11 @@
                 <action android:name="com.quicknotes.byhmnth.ACTION_MIDNIGHT_WIDGET_TICK" />
             </intent-filter>
         </receiver>
+
+        <!-- Widget Pin Placement Success Receiver -->
+        <receiver
+            android:name="com.quicknotes.byhmnth.WidgetPinSuccessReceiver"
+            android:exported="true" />
 
         <!-- Note Selection / Configuration Activity for SingleNoteWidget -->
         <activity

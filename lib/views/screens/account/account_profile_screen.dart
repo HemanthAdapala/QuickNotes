@@ -57,10 +57,11 @@ class _AccountProfileScreenState extends State<AccountProfileScreen> {
     );
   }
 
-  void _handleSkip() {
+  Future<void> _handleSkip() async {
     HapticFeedback.lightImpact();
     FocusScope.of(context).unfocus();
     if (widget.isSetupFlow || !Navigator.canPop(context)) {
+      await SessionManager().markSessionEstablished();
       _navigateToHome();
     } else {
       Navigator.pop(context);
@@ -246,6 +247,7 @@ class _AccountProfileScreenState extends State<AccountProfileScreen> {
     );
 
     if (widget.isSetupFlow || !Navigator.canPop(context)) {
+      await SessionManager().markSessionEstablished(userId: activeId);
       _navigateToHome();
     } else {
       Navigator.pop(context);

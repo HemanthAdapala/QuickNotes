@@ -1,3 +1,4 @@
+import 'dart:async' show unawaited;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
@@ -13,11 +14,17 @@ import 'services/reminder_scheduler.dart';
 import 'services/android_reminder_scheduler.dart';
 import 'services/widget_data_adapter.dart';
 import 'services/deep_link_coordinator.dart';
+import 'services/backup/auto_backup_scheduler.dart';
+import 'services/backup/auto_backup_lifecycle_observer.dart';
+import 'services/backup/attachment_uri_resolver.dart';
 import 'themes/quick_notes_theme.dart';
 import 'views/screens/splash_screen.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
+
+  // Warm documents directory cache so restored attachment:// URIs resolve synchronously in UI
+  await AttachmentUriResolver.ensureInitialized();
 
   // Enable runtime fetching so missing fonts like PlusJakartaSans and Outfit can load
   GoogleFonts.config.allowRuntimeFetching = true;
@@ -53,6 +60,20 @@ void main() async {
           : LoggingReminderScheduler();
 
   final taskEngine = TaskEngine(scheduler: scheduler);
+
+  // Initialize Android Auto Backup background scheduling & lifecycle catch-up
+  if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
+    try {
+      final autoBackupScheduler = AutoBackupScheduler();
+      unawaited(autoBackupScheduler.initialize());
+
+      final autoBackupObserver =
+          AutoBackupLifecycleObserver(scheduler: autoBackupScheduler);
+      autoBackupObserver.attach();
+    } catch (_) {
+      // Non-blocking fault tolerance
+    }
+  }
 
   runApp(
     MultiProvider(

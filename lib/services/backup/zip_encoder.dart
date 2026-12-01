@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:typed_data';
 
 /// ZipInputEntry — Uncompressed file entry to be encoded into a ZIP container.
@@ -283,13 +284,26 @@ class ZipEncoder {
     return crc ^ 0xFFFFFFFF;
   }
 
+  static bool _isAscii(String value) {
+    for (var i = 0; i < value.length; i++) {
+      if (value.codeUnitAt(i) > 0x7F) return false;
+    }
+    return true;
+  }
+
   /// Encodes a list of ZipInputEntry items into valid ZIP file bytes.
   static List<int> encode(List<ZipInputEntry> entries) {
     final buffer = BytesBuilder();
     final cdHeaderOffsets = <int>[];
+    final encodedNames = <List<int>>[];
+    final entryFlags = <int>[];
 
     for (final entry in entries) {
-      final nameBytes = Uint8List.fromList(entry.name.codeUnits);
+      final nameBytes = utf8.encode(entry.name);
+      final flags = _isAscii(entry.name) ? 0 : 0x0800;
+      encodedNames.add(nameBytes);
+      entryFlags.add(flags);
+
       final crc = computeCrc32(entry.bytes);
       final size = entry.bytes.length;
 
@@ -299,7 +313,7 @@ class ZipEncoder {
       final header = ByteData(30);
       header.setUint32(0, 0x04034b50, Endian.little);
       header.setUint16(4, 20, Endian.little); // Version needed
-      header.setUint16(6, 0, Endian.little); // General flags
+      header.setUint16(6, flags, Endian.little); // General flags (0x0800 = UTF-8)
       header.setUint16(8, 0, Endian.little); // Compression method (0 = STORE)
       header.setUint16(10, 0, Endian.little); // File time
       header.setUint16(12, 0, Endian.little); // File date
@@ -318,7 +332,8 @@ class ZipEncoder {
 
     for (var i = 0; i < entries.length; i++) {
       final entry = entries[i];
-      final nameBytes = Uint8List.fromList(entry.name.codeUnits);
+      final nameBytes = encodedNames[i];
+      final flags = entryFlags[i];
       final crc = computeCrc32(entry.bytes);
       final size = entry.bytes.length;
       final localHeaderOffset = cdHeaderOffsets[i];
@@ -328,7 +343,7 @@ class ZipEncoder {
       cdHeader.setUint32(0, 0x02014b50, Endian.little);
       cdHeader.setUint16(4, 20, Endian.little); // Version made by
       cdHeader.setUint16(6, 20, Endian.little); // Version needed
-      cdHeader.setUint16(8, 0, Endian.little); // General flags
+      cdHeader.setUint16(8, flags, Endian.little); // General flags (0x0800 = UTF-8)
       cdHeader.setUint16(
           10, 0, Endian.little); // Compression method (0 = STORE)
       cdHeader.setUint16(12, 0, Endian.little); // File time

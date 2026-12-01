@@ -130,6 +130,7 @@ class _SplashScreenState extends State<SplashScreen>
                         _splashController.recoveryResult!.isEligible
                     ? FirstRunRecoveryFlow(
                         recoveryResult: _splashController.recoveryResult!,
+                        navigateToProfileOnComplete: false,
                       )
                     : const HomeScreen(),
               ),
@@ -143,6 +144,7 @@ class _SplashScreenState extends State<SplashScreen>
       case SplashDestination.recovery:
         nextScreen = FirstRunRecoveryFlow(
           recoveryResult: _splashController.recoveryResult!,
+          navigateToProfileOnComplete: false,
         );
         break;
       case SplashDestination.home:

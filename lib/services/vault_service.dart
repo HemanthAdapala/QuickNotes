@@ -99,6 +99,39 @@ class VaultService {
     return "${base64Encode(iv.bytes)}:${encrypted.base64}";
   }
 
+  // Check whether a persistent master key exists without creating one as a side effect.
+  Future<bool> hasMasterKey() async {
+    try {
+      final masterKey = await _secureStorage.read(key: 'vault_master_key');
+      return masterKey != null && masterKey.isNotEmpty;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  // Non-mutating check whether ciphertext can be decrypted with the current device Vault key.
+  Future<bool> canDecryptText(String ciphertextWithIv) async {
+    if (ciphertextWithIv.isEmpty) return true;
+    final parts = ciphertextWithIv.split(':');
+    if (parts.length != 2) {
+      return true;
+    }
+    try {
+      final masterKey = await _secureStorage.read(key: 'vault_master_key');
+      if (masterKey == null || masterKey.isEmpty) {
+        return false;
+      }
+      final key = enc.Key.fromBase64(masterKey);
+      final iv = enc.IV(base64Decode(parts[0]));
+      final encrypted = enc.Encrypted.fromBase64(parts[1]);
+      final encrypter = enc.Encrypter(enc.AES(key, mode: enc.AESMode.cbc));
+      encrypter.decrypt(encrypted, iv: iv);
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
   // AES-256-CBC decryption
   Future<String> decryptText(String ciphertextWithIv) async {
     if (ciphertextWithIv.isEmpty) return ciphertextWithIv;

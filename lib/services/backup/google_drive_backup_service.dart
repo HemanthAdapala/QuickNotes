@@ -2,17 +2,20 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:google_sign_in/google_sign_in.dart';
-import 'package:path/path.dart' as p;
 
+import '../../models/session_type.dart';
 import '../authentication_service.dart';
 import '../database_service.dart';
 import '../session_manager.dart';
+import 'backup_format.dart';
 import 'backup_integrity.dart';
 import 'backup_manifest.dart';
 import 'backup_storage_adapter.dart';
 import 'drive_storage_exception.dart';
 import 'remote_backup_metadata.dart';
+import 'zip_decoder.dart';
 
 typedef AccessTokenProvider = Future<String?> Function();
 
@@ -28,9 +31,25 @@ typedef AccessTokenProvider = Future<String?> Function();
 /// 7. BOUNDED RETRIES & 401 REFRESH: Exponential backoff for 5xx/429 with single silent auth refresh on 401.
 class GoogleDriveBackupService implements BackupStorageAdapter {
   final GoogleSignIn _googleSignIn;
+  final GoogleSignInAuthorizationClient? _customAuthorizationClient;
+  final GoogleSignInAccount? Function()? _accountProvider;
+  final Future<void> Function()? _initializeAuth;
   final HttpClient _httpClient;
   final SessionManager _sessionManager;
   final AccessTokenProvider? _customTokenProvider;
+  final String? defaultBackupType;
+  final bool nonInteractive;
+  final bool promptUserForScope;
+  final Duration _requestTimeout;
+  final Duration _transferTimeout;
+  bool? _scopedNonInteractive;
+  String? _lastAccessToken;
+
+  bool get isNonInteractive => _scopedNonInteractive ?? nonInteractive;
+
+  static const Duration defaultConnectionTimeout = Duration(seconds: 15);
+  static const Duration defaultRequestTimeout = Duration(seconds: 30);
+  static const Duration defaultTransferTimeout = Duration(minutes: 2);
 
   static const String _driveApiHost = 'www.googleapis.com';
   static const String _driveScope =
@@ -38,21 +57,121 @@ class GoogleDriveBackupService implements BackupStorageAdapter {
 
   GoogleDriveBackupService({
     GoogleSignIn? googleSignIn,
+    GoogleSignInAuthorizationClient? authorizationClient,
+    GoogleSignInAccount? Function()? accountProvider,
+    Future<void> Function()? initializeAuth,
     HttpClient? httpClient,
     SessionManager? sessionManager,
     AccessTokenProvider? customTokenProvider,
-  })  : _googleSignIn = googleSignIn ?? AuthenticationService().googleSignIn,
-        _httpClient = httpClient ?? HttpClient(),
+    this.defaultBackupType,
+    this.nonInteractive = false,
+    this.promptUserForScope = true,
+    Duration? connectionTimeout,
+    Duration? requestTimeout,
+    Duration? transferTimeout,
+  })  : _googleSignIn = googleSignIn ?? GoogleSignIn.instance,
+        _customAuthorizationClient = authorizationClient,
+        _accountProvider = accountProvider,
+        _initializeAuth = initializeAuth,
+        _httpClient = httpClient ??
+            (HttpClient()
+              ..connectionTimeout =
+                  connectionTimeout ?? defaultConnectionTimeout),
         _sessionManager = sessionManager ?? SessionManager(),
-        _customTokenProvider = customTokenProvider;
+        _customTokenProvider = customTokenProvider,
+        _requestTimeout = requestTimeout ?? defaultRequestTimeout,
+        _transferTimeout = transferTimeout ?? defaultTransferTimeout;
+
+  bool _hasValidGoogleSession() {
+    if (!_sessionManager.isInitialized) return true;
+    return _sessionManager.isLoggedIn &&
+        _sessionManager.activeSessionType == SessionType.google;
+  }
+
+  Future<GoogleSignInAuthorizationClient> _resolveAuthorizationClient() async {
+    if (_customAuthorizationClient != null) {
+      return _customAuthorizationClient!;
+    }
+    if (_initializeAuth != null) {
+      await _initializeAuth!();
+    } else if (identical(_googleSignIn, GoogleSignIn.instance)) {
+      await AuthenticationService().ensureInitialized();
+    }
+    final account = _accountProvider?.call() ??
+        (identical(_googleSignIn, GoogleSignIn.instance)
+            ? AuthenticationService().currentAccount
+            : null);
+    if (account != null) {
+      return account.authorizationClient;
+    }
+    return _googleSignIn.authorizationClient;
+  }
+
+  /// Checks non-interactively whether Google Drive authorization has already
+  /// been granted without displaying consent UI.
+  Future<bool> isDriveAuthorized() async {
+    if (!_hasValidGoogleSession()) return false;
+    if (_customTokenProvider != null) {
+      try {
+        final token = await _customTokenProvider!();
+        return token != null && token.isNotEmpty;
+      } catch (_) {
+        return false;
+      }
+    }
+    try {
+      final authClient = await _resolveAuthorizationClient();
+      final authz = await authClient.authorizationForScopes(
+        const [_driveScope],
+      );
+      if (authz != null && authz.accessToken.isNotEmpty) {
+        _lastAccessToken = authz.accessToken;
+        return true;
+      }
+      return false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Explicitly requests Google Drive authorization (`drive.file`) via
+  /// `authorizationClient` when initiated by a user-facing Drive action.
+  Future<bool> requestDriveAuthorization() async {
+    if (!_hasValidGoogleSession()) return false;
+    try {
+      final authClient = await _resolveAuthorizationClient();
+      final existing = await authClient.authorizationForScopes(
+        const [_driveScope],
+      );
+      if (existing != null && existing.accessToken.isNotEmpty) {
+        _lastAccessToken = existing.accessToken;
+        return true;
+      }
+      if (isNonInteractive || !promptUserForScope) {
+        return false;
+      }
+      final granted = await authClient.authorizeScopes(const [_driveScope]);
+      if (granted.accessToken.isEmpty) {
+        return false;
+      }
+      _lastAccessToken = granted.accessToken;
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
 
   // ── 1. Upload Backup ──────────────────────────────────────────────────────
   @override
   Future<RemoteBackupMetadata> uploadBackup({
     required File localBackupFile,
     required BackupManifest manifest,
+    String? backupType,
+    bool? nonInteractive,
   }) async {
-    if (!localBackupFile.existsSync()) {
+    _scopedNonInteractive = nonInteractive;
+    try {
+      if (!localBackupFile.existsSync()) {
       throw const DriveStorageException(
         type: DriveStorageErrorType.uploadFailed,
         message: 'Specified local backup file does not exist on disk',
@@ -65,8 +184,27 @@ class GoogleDriveBackupService implements BackupStorageAdapter {
       );
     }
 
+    if (manifest.identity.providerUserIdHash.trim().isEmpty) {
+      throw const DriveStorageException(
+        type: DriveStorageErrorType.uploadFailed,
+        message: 'Cannot upload backup with empty providerUserIdHash',
+      );
+    }
+
+    if (!manifest.isLegacyHashFormat && !manifest.isStandardSha256) {
+      throw DriveStorageException(
+        type: DriveStorageErrorType.uploadFailed,
+        message:
+            'Unsupported backup manifest hashAlgorithm: ${manifest.hashAlgorithm}',
+      );
+    }
+
+    final effectiveBackupType = backupType ?? defaultBackupType;
     final localBytes = localBackupFile.readAsBytesSync();
-    final actualSha256 = BackupIntegrity.sha256Bytes(localBytes);
+    final actualSha256 = BackupIntegrity.hashBytesForAlgorithm(
+      localBytes,
+      useLegacyPreP04: manifest.isLegacyHashFormat,
+    );
 
     final folderId = await _resolveBackupsFolderId();
     final fileName =
@@ -80,10 +218,13 @@ class GoogleDriveBackupService implements BackupStorageAdapter {
       'databaseSchemaVersion': '${manifest.databaseSchemaVersion}',
       'folderCount': '${manifest.contents.folders}',
       'formatVersion': '${manifest.formatVersion}',
+      if (manifest.hashAlgorithm != null)
+        'hashAlgorithm': manifest.hashAlgorithm!,
       'noteCount': '${manifest.contents.notes}',
       'providerUserIdHash': manifest.identity.providerUserIdHash,
       'sha256Checksum': actualSha256,
       'taskCount': '${manifest.contents.tasks}',
+      if (effectiveBackupType != null) 'backupType': effectiveBackupType,
     };
 
     final metadataJson = jsonEncode({
@@ -137,20 +278,26 @@ class GoogleDriveBackupService implements BackupStorageAdapter {
       attachmentCount: manifest.contents.attachments,
       providerUserIdHash: manifest.identity.providerUserIdHash,
       sha256Checksum: actualSha256,
+      backupType: effectiveBackupType,
     );
+    } finally {
+      _scopedNonInteractive = null;
+    }
   }
 
   // ── 2. List Backups ───────────────────────────────────────────────────────
   @override
   Future<List<RemoteBackupMetadata>> listBackups() async {
     final activeUserId = _sessionManager.activeUserId;
-    if (activeUserId == null || activeUserId.isEmpty) {
+    if (activeUserId == null || activeUserId.trim().isEmpty) {
       throw const DriveStorageException(
         type: DriveStorageErrorType.unauthenticated,
         message: 'No active session exists to perform listBackups',
       );
     }
     var currentProviderUserIdHash = BackupIntegrity.sha256String(activeUserId);
+    var legacyProviderUserIdHash =
+        BackupIntegrity.legacyPreP04Sha256String(activeUserId);
     try {
       final db = await DatabaseService.instance.database;
       final identityMaps = await db.query(
@@ -163,25 +310,59 @@ class GoogleDriveBackupService implements BackupStorageAdapter {
         final pUserId = identityMaps.first['providerUserId'] as String? ?? '';
         if (pUserId.isNotEmpty) {
           currentProviderUserIdHash = BackupIntegrity.sha256String(pUserId);
+          legacyProviderUserIdHash =
+              BackupIntegrity.legacyPreP04Sha256String(pUserId);
         }
       }
     } catch (_) {}
 
-    final folderId = await _resolveBackupsFolderId();
-
-    final query =
-        "'$folderId' in parents and mimeType != 'application/vnd.google-apps.folder' and trashed = false";
-    final uri = Uri.https(_driveApiHost, '/drive/v3/files', {
-      'q': query,
-      'fields': 'files(id,name,size,createdTime,modifiedTime,appProperties)',
-      'orderBy': 'createdTime desc',
-    });
-
-    final responseMap = await _executeRequest(method: 'GET', uri: uri);
-    final rawFiles = responseMap['files'] as List? ?? [];
-    final results = <RemoteBackupMetadata>[];
-
     final fallbackActiveUserIdHash = BackupIntegrity.sha256String(activeUserId);
+    final legacyFallbackUserIdHash =
+        BackupIntegrity.legacyPreP04Sha256String(activeUserId);
+    if (!BackupIntegrity.isValidSha256Hex(currentProviderUserIdHash) ||
+        !BackupIntegrity.isValidSha256Hex(fallbackActiveUserIdHash)) {
+      throw const DriveStorageException(
+        type: DriveStorageErrorType.unauthenticated,
+        message: 'Invalid active identity hash for listBackups',
+      );
+    }
+
+    final folderId = await _findBackupsFolderIdReadOnly();
+    if (folderId == null) {
+      return [];
+    }
+
+    final escapedFolderId = escapeDriveQueryLiteral(folderId);
+    final query =
+        "'$escapedFolderId' in parents and mimeType != 'application/vnd.google-apps.folder' and trashed = false";
+    final rawFiles = <dynamic>[];
+    String? pageToken;
+    final seenPageTokens = <String>{};
+
+    do {
+      final uri = Uri.https(_driveApiHost, '/drive/v3/files', {
+        'q': query,
+        'fields':
+            'nextPageToken,files(id,name,size,createdTime,modifiedTime,appProperties)',
+        'orderBy': 'createdTime desc',
+        if (pageToken != null && pageToken.isNotEmpty) 'pageToken': pageToken,
+      });
+
+      final responseMap = await _executeRequest(method: 'GET', uri: uri);
+      final pageFiles = responseMap['files'] as List? ?? [];
+      rawFiles.addAll(pageFiles);
+
+      final nextToken = responseMap['nextPageToken'] as String?;
+      if (nextToken == null ||
+          nextToken.isEmpty ||
+          !seenPageTokens.add(nextToken)) {
+        pageToken = null;
+      } else {
+        pageToken = nextToken;
+      }
+    } while (pageToken != null);
+
+    final results = <RemoteBackupMetadata>[];
 
     for (final raw in rawFiles) {
       if (raw is! Map) continue;
@@ -196,11 +377,17 @@ class GoogleDriveBackupService implements BackupStorageAdapter {
         });
       }
 
-      final fileUserIdHash = appProps['providerUserIdHash'] ?? '';
-      // Identity Isolation: Filter out backups created by other user identities
-      if (fileUserIdHash.isNotEmpty &&
-          fileUserIdHash != currentProviderUserIdHash &&
-          fileUserIdHash != fallbackActiveUserIdHash) {
+      final fileUserIdHash = (appProps['providerUserIdHash'] ?? '').trim();
+      final fileHashAlgorithm = appProps['hashAlgorithm'];
+      // Identity Isolation (Fail-Closed): Missing, empty, invalid, or mismatched providerUserIdHash MUST be rejected.
+      if (!_matchesListedBackupIdentity(
+        fileUserIdHash: fileUserIdHash,
+        fileHashAlgorithm: fileHashAlgorithm,
+        standardProviderUserIdHash: currentProviderUserIdHash,
+        standardFallbackUserIdHash: fallbackActiveUserIdHash,
+        legacyProviderUserIdHash: legacyProviderUserIdHash,
+        legacyFallbackUserIdHash: legacyFallbackUserIdHash,
+      )) {
         continue;
       }
 
@@ -221,15 +408,15 @@ class GoogleDriveBackupService implements BackupStorageAdapter {
         formatVersion: int.tryParse(appProps['formatVersion'] ?? '1') ?? 1,
         databaseSchemaVersion:
             int.tryParse(appProps['databaseSchemaVersion'] ?? '18') ?? 18,
-        appVersion: appProps['appVersion'] ?? '1.1.0+2',
+        appVersion:
+            appProps['appVersion'] ?? BackupFormat.defaultAppVersion,
         noteCount: int.tryParse(appProps['noteCount'] ?? '0') ?? 0,
         folderCount: int.tryParse(appProps['folderCount'] ?? '0') ?? 0,
         taskCount: int.tryParse(appProps['taskCount'] ?? '0') ?? 0,
         attachmentCount: int.tryParse(appProps['attachmentCount'] ?? '0') ?? 0,
-        providerUserIdHash: fileUserIdHash.isNotEmpty
-            ? fileUserIdHash
-            : currentProviderUserIdHash,
+        providerUserIdHash: fileUserIdHash,
         sha256Checksum: appProps['sha256Checksum'] ?? '',
+        backupType: appProps['backupType'],
       ));
     }
 
@@ -250,39 +437,103 @@ class GoogleDriveBackupService implements BackupStorageAdapter {
       );
     }
 
-    // Fetch remote file metadata for expected SHA-256 checksum comparison
-    String? expectedSha256;
-    try {
-      final metaUri = Uri.https(_driveApiHost, '/drive/v3/files/$remoteFileId',
-          {'fields': 'appProperties'});
-      final metaMap = await _executeRequest(method: 'GET', uri: metaUri);
-      final appProps =
-          Map<String, String>.from(metaMap['appProperties'] as Map? ?? {});
-      expectedSha256 = appProps['sha256Checksum'];
-    } catch (_) {}
-
     final tmpFile = File('${destinationLocalFile.path}.tmp');
     if (tmpFile.existsSync()) tmpFile.deleteSync();
-    if (!tmpFile.parent.existsSync())
-      tmpFile.parent.createSync(recursive: true);
 
     try {
-      final mediaUri = Uri.https(
-          _driveApiHost, '/drive/v3/files/$remoteFileId', {'alt': 'media'});
-      final mediaBytes = await _executeRawRequest(method: 'GET', uri: mediaUri);
+      // Fetch remote file metadata & integrity expectations strictly (fail closed)
+      final metaUri = Uri.https(_driveApiHost, '/drive/v3/files/$remoteFileId',
+          {'fields': 'size,appProperties'});
+      final metaMap = await _executeRequest(
+        method: 'GET',
+        uri: metaUri,
+        defaultFailureType: DriveStorageErrorType.downloadFailed,
+      );
 
-      tmpFile.writeAsBytesSync(mediaBytes, flush: true);
+      final rawAppProps = metaMap['appProperties'];
+      if (rawAppProps is! Map) {
+        throw const DriveStorageException(
+          type: DriveStorageErrorType.downloadFailed,
+          message:
+              'Remote backup metadata missing appProperties required for integrity verification',
+        );
+      }
 
-      // Verify SHA-256 checksum if metadata was present
-      if (expectedSha256 != null && expectedSha256.isNotEmpty) {
-        final downloadedSha256 = BackupIntegrity.sha256Bytes(mediaBytes);
-        if (downloadedSha256 != expectedSha256) {
-          if (tmpFile.existsSync()) tmpFile.deleteSync();
+      final appProps = <String, String>{};
+      for (final entry in rawAppProps.entries) {
+        final key = entry.key;
+        final val = entry.value;
+        if (key is! String || val is! String) {
           throw const DriveStorageException(
             type: DriveStorageErrorType.downloadFailed,
-            message: 'Downloaded cloud backup SHA-256 checksum mismatch',
+            message:
+                'Remote backup metadata appProperties contains non-string entry',
           );
         }
+        appProps[key] = val;
+      }
+
+      final expectedSha256 = appProps['sha256Checksum'];
+      if (expectedSha256 == null || expectedSha256.isEmpty) {
+        throw const DriveStorageException(
+          type: DriveStorageErrorType.downloadFailed,
+          message:
+              'Remote backup metadata missing required sha256Checksum for integrity verification',
+        );
+      }
+
+      final hasHashAlgorithmKey = appProps.containsKey('hashAlgorithm');
+      final expectedHashAlgorithm = appProps['hashAlgorithm'];
+
+      int? expectedDriveSize;
+      if (metaMap.containsKey('size') && metaMap['size'] != null) {
+        final rawSize = metaMap['size'];
+        final parsedSize =
+            rawSize is int ? rawSize : int.tryParse(rawSize.toString());
+        if (parsedSize == null || parsedSize < 0) {
+          throw const DriveStorageException(
+            type: DriveStorageErrorType.downloadFailed,
+            message: 'Remote backup metadata contains invalid size field',
+          );
+        }
+        expectedDriveSize = parsedSize;
+      }
+
+      final mediaUri = Uri.https(
+          _driveApiHost, '/drive/v3/files/$remoteFileId', {'alt': 'media'});
+      final mediaBytes = await _executeRawRequest(
+        method: 'GET',
+        uri: mediaUri,
+        defaultFailureType: DriveStorageErrorType.downloadFailed,
+      );
+
+      if (expectedDriveSize != null &&
+          mediaBytes.length != expectedDriveSize) {
+        throw DriveStorageException(
+          type: DriveStorageErrorType.downloadFailed,
+          message:
+              'Downloaded cloud backup size mismatch (expected $expectedDriveSize bytes, received ${mediaBytes.length})',
+        );
+      }
+
+      if (!tmpFile.parent.existsSync()) {
+        tmpFile.parent.createSync(recursive: true);
+      }
+      tmpFile.writeAsBytesSync(mediaBytes, flush: true);
+
+      // Verify SHA-256 checksum & algorithm contract strictly before promoting .tmp
+      final checksumValid = _verifyDownloadedArchiveSha256(
+        mediaBytes: mediaBytes,
+        expectedSha256: expectedSha256,
+        hasHashAlgorithmKey: hasHashAlgorithmKey,
+        expectedHashAlgorithm: expectedHashAlgorithm,
+      );
+      if (!checksumValid) {
+        if (tmpFile.existsSync()) tmpFile.deleteSync();
+        throw const DriveStorageException(
+          type: DriveStorageErrorType.downloadFailed,
+          message: 'Downloaded cloud backup SHA-256 checksum mismatch',
+        );
       }
 
       if (destinationLocalFile.existsSync()) destinationLocalFile.deleteSync();
@@ -313,6 +564,14 @@ class GoogleDriveBackupService implements BackupStorageAdapter {
   }
 
   // ── 5. Folder Discovery & Creation Strategy ───────────────────────────────
+  Future<String?> _findBackupsFolderIdReadOnly() async {
+    final rootFolderId = await _findFolderId(
+        folderName: 'Quick Notes', parentFolderId: 'root');
+    if (rootFolderId == null) return null;
+    return await _findFolderId(
+        folderName: 'Backups', parentFolderId: rootFolderId);
+  }
+
   Future<String> _resolveBackupsFolderId() async {
     final rootFolderId = await _findOrCreateFolder(
         folderName: 'Quick Notes', parentFolderId: 'root');
@@ -320,20 +579,70 @@ class GoogleDriveBackupService implements BackupStorageAdapter {
         folderName: 'Backups', parentFolderId: rootFolderId);
   }
 
-  Future<String> _findOrCreateFolder(
+  /// Escapes backslash (`\`) and single-quote (`'`) characters for Drive v3 `q` literals.
+  @visibleForTesting
+  static String escapeDriveQueryLiteral(String value) {
+    return value.replaceAll(r'\', r'\\').replaceAll("'", r"\'");
+  }
+
+  Future<String?> _findFolderId(
       {required String folderName, required String parentFolderId}) async {
+    final escapedName = escapeDriveQueryLiteral(folderName);
+    final escapedParentId = escapeDriveQueryLiteral(parentFolderId);
     final query =
-        "name = '$folderName' and '$parentFolderId' in parents and mimeType = 'application/vnd.google-apps.folder' and trashed = false";
+        "name = '$escapedName' and '$escapedParentId' in parents and mimeType = 'application/vnd.google-apps.folder' and trashed = false";
     final searchUri = Uri.https(_driveApiHost, '/drive/v3/files', {
       'q': query,
-      'fields': 'files(id,name)',
+      'fields': 'files(id,name,createdTime,modifiedTime)',
+      'orderBy': 'createdTime asc',
     });
 
     final searchMap = await _executeRequest(method: 'GET', uri: searchUri);
     final files = searchMap['files'] as List? ?? [];
 
-    if (files.isNotEmpty) {
-      return files.first['id'] as String;
+    return _selectDeterministicFolderId(files);
+  }
+
+  static String? _selectDeterministicFolderId(List files) {
+    final candidates = <({String id, DateTime? createdAt})>[];
+    for (final raw in files) {
+      if (raw is! Map) continue;
+      final id = raw['id'] as String?;
+      if (id == null || id.isEmpty) continue;
+      final rawCreated = raw['createdTime'] as String?;
+      DateTime? createdAt;
+      if (rawCreated != null && rawCreated.isNotEmpty) {
+        createdAt = DateTime.tryParse(rawCreated)?.toUtc();
+      }
+      candidates.add((id: id, createdAt: createdAt));
+    }
+    if (candidates.isEmpty) return null;
+
+    candidates.sort((a, b) {
+      final aTime = a.createdAt;
+      final bTime = b.createdAt;
+      if (aTime != null && bTime != null) {
+        final cmp = aTime.compareTo(bTime);
+        if (cmp != 0) return cmp;
+      } else if (aTime != null && bTime == null) {
+        return -1;
+      } else if (aTime == null && bTime != null) {
+        return 1;
+      }
+      return a.id.compareTo(b.id);
+    });
+
+    return candidates.first.id;
+  }
+
+  Future<String> _findOrCreateFolder(
+      {required String folderName, required String parentFolderId}) async {
+    final existingId = await _findFolderId(
+      folderName: folderName,
+      parentFolderId: parentFolderId,
+    );
+    if (existingId != null && existingId.isNotEmpty) {
+      return existingId;
     }
 
     final createUri = Uri.https(_driveApiHost, '/drive/v3/files');
@@ -367,54 +676,153 @@ class GoogleDriveBackupService implements BackupStorageAdapter {
       if (customToken != null && customToken.isNotEmpty) return customToken;
     }
 
-    try {
-      var account = _googleSignIn.currentUser;
-      if (account == null || forceRefresh) {
-        account = await _googleSignIn.signInSilently();
-      }
-      if (account == null) {
-        account = await _googleSignIn.signIn();
-      }
-      if (account == null) {
-        throw const DriveStorageException(
-          type: DriveStorageErrorType.unauthenticated,
-          message:
-              'User cancelled Google authentication or no account available',
-        );
-      }
-
-      // Ensure Google Drive scope is explicitly authorized
-      try {
-        final hasScope = await _googleSignIn.canAccessScopes([_driveScope]);
-        if (!hasScope) {
-          final granted = await _googleSignIn.requestScopes([_driveScope]);
-          if (!granted) {
-            throw const DriveStorageException(
-              type: DriveStorageErrorType.permissionDenied,
-              message: 'Google Drive permission scope was not granted by user',
-            );
-          }
-        }
-      } catch (e) {
-        if (e is DriveStorageException) rethrow;
-      }
-
-      final auth = await account.authentication;
-      final token = auth.accessToken;
-      if (token == null || token.isEmpty) {
-        throw const DriveStorageException(
-          type: DriveStorageErrorType.unauthenticated,
-          message: 'Failed to retrieve Google OAuth access token',
-        );
-      }
-      return token;
-    } catch (e) {
-      if (e is DriveStorageException) rethrow;
-      throw DriveStorageException(
+    if (!_hasValidGoogleSession()) {
+      throw const DriveStorageException(
         type: DriveStorageErrorType.unauthenticated,
-        message: 'Google authentication error: ${e.toString()}',
+        message: 'Google account sign-in is required before accessing Google Drive.',
       );
     }
+
+    try {
+      final authClient = await _resolveAuthorizationClient();
+      if (forceRefresh &&
+          _lastAccessToken != null &&
+          _lastAccessToken!.isNotEmpty) {
+        try {
+          await authClient.clearAuthorizationToken(
+            accessToken: _lastAccessToken!,
+          );
+        } catch (_) {}
+        _lastAccessToken = null;
+      }
+
+      // 1. Silent non-interactive authorization check via v7 authorizationClient
+      var authz = await authClient.authorizationForScopes(
+        const [_driveScope],
+      );
+
+      // 2. Interactive consent only when foreground user-initiated action permits it
+      if (authz == null || authz.accessToken.isEmpty) {
+        if (isNonInteractive || !promptUserForScope) {
+          throw DriveStorageException(
+            type: DriveStorageErrorType.permissionDenied,
+            message: isNonInteractive
+                ? 'Google Drive permission scope is missing in background mode.'
+                : 'Google Drive permission scope has not been granted yet',
+          );
+        }
+        authz = await authClient.authorizeScopes(const [_driveScope]);
+      }
+
+      final token = authz.accessToken;
+      if (token.isEmpty) {
+        throw const DriveStorageException(
+          type: DriveStorageErrorType.permissionDenied,
+          message: 'Google Drive permission scope was not granted by user',
+        );
+      }
+      _lastAccessToken = token;
+      return token;
+    } catch (e) {
+      throw _mapAuthOrScopeException(e);
+    }
+  }
+
+  static DriveStorageException _mapAuthOrScopeException(Object e) {
+    if (e is DriveStorageException) return e;
+    if (e is SocketException || e is TimeoutException) {
+      return DriveStorageException(
+        type: DriveStorageErrorType.networkUnavailable,
+        message: 'Google authentication network error: ${e.toString()}',
+      );
+    }
+    if (e is GoogleSignInException) {
+      final desc = e.description ?? '';
+      final lower = desc.toLowerCase();
+      if (e.code == GoogleSignInExceptionCode.canceled) {
+        return const DriveStorageException(
+          type: DriveStorageErrorType.permissionDenied,
+          message: 'Google Drive permission scope was not granted by user',
+        );
+      }
+      if (e.code == GoogleSignInExceptionCode.uiUnavailable) {
+        return const DriveStorageException(
+          type: DriveStorageErrorType.permissionDenied,
+          message: 'Google Drive authorization requires user interaction.',
+        );
+      }
+      if (e.code == GoogleSignInExceptionCode.userMismatch ||
+          desc.contains('SIGN_IN_REQUIRED') ||
+          desc.contains('4:') ||
+          lower.contains('no account') ||
+          lower.contains('not signed in')) {
+        return DriveStorageException(
+          type: DriveStorageErrorType.unauthenticated,
+          message: 'Google account authentication is required: $desc',
+        );
+      }
+      if (e.code == GoogleSignInExceptionCode.interrupted ||
+          lower.contains('network') ||
+          desc.contains('NETWORK_ERROR') ||
+          desc.contains('7:')) {
+        return DriveStorageException(
+          type: DriveStorageErrorType.networkUnavailable,
+          message:
+              'Google Drive authorization network error: ${desc.isNotEmpty ? desc : e.code.name}',
+        );
+      }
+      if (e.code == GoogleSignInExceptionCode.clientConfigurationError ||
+          e.code == GoogleSignInExceptionCode.providerConfigurationError) {
+        return DriveStorageException(
+          type: DriveStorageErrorType.permissionDenied,
+          message:
+              'Google Drive authorization configuration error: ${desc.isNotEmpty ? desc : e.code.name}',
+        );
+      }
+      if (lower.contains('cancel') ||
+          lower.contains('denied') ||
+          lower.contains('access_denied') ||
+          lower.contains('permission') ||
+          lower.contains('scope') ||
+          desc.contains('16:') ||
+          desc.contains('Platform returned null unexpectedly')) {
+        return DriveStorageException(
+          type: DriveStorageErrorType.permissionDenied,
+          message: 'Google Drive permission check failed: $desc',
+        );
+      }
+      return DriveStorageException(
+        type: DriveStorageErrorType.permissionDenied,
+        message:
+            'Google Drive authorization failed: ${desc.isNotEmpty ? desc : e.code.name}',
+      );
+    }
+    if (e is PlatformException) {
+      final code = e.code.toLowerCase();
+      final msg = e.message ?? '';
+      if (code.contains('network') ||
+          msg.contains('NETWORK_ERROR') ||
+          msg.contains('7:') ||
+          msg.contains('SocketException')) {
+        return DriveStorageException(
+          type: DriveStorageErrorType.networkUnavailable,
+          message: 'Google authentication network error: ${e.message ?? e.code}',
+        );
+      }
+      if (code.contains('access_denied') ||
+          code.contains('permission') ||
+          code.contains('scope') ||
+          msg.contains('access_denied')) {
+        return DriveStorageException(
+          type: DriveStorageErrorType.permissionDenied,
+          message: 'Google Drive permission check failed: ${e.message ?? e.code}',
+        );
+      }
+    }
+    return DriveStorageException(
+      type: DriveStorageErrorType.unauthenticated,
+      message: 'Google authentication error: ${e.toString()}',
+    );
   }
 
   Future<Map<String, dynamic>> _executeRequest({
@@ -422,12 +830,15 @@ class GoogleDriveBackupService implements BackupStorageAdapter {
     required Uri uri,
     String? contentType,
     List<int>? bodyBytes,
+    DriveStorageErrorType defaultFailureType =
+        DriveStorageErrorType.uploadFailed,
   }) async {
     final responseBytes = await _executeRawRequest(
       method: method,
       uri: uri,
       contentType: contentType,
       bodyBytes: bodyBytes,
+      defaultFailureType: defaultFailureType,
     );
 
     if (responseBytes.isEmpty) return {};
@@ -441,43 +852,134 @@ class GoogleDriveBackupService implements BackupStorageAdapter {
     required Uri uri,
     String? contentType,
     List<int>? bodyBytes,
+    DriveStorageErrorType defaultFailureType =
+        DriveStorageErrorType.uploadFailed,
   }) async {
     int maxAttempts = 3;
     bool attemptedAuthRefresh = false;
 
     for (int attempt = 1; attempt <= maxAttempts; attempt++) {
+      HttpClientRequest? activeRequest;
       try {
         final token =
             await _getFreshAccessToken(forceRefresh: attemptedAuthRefresh);
+        _lastAccessToken = token;
 
-        final request = await _httpClient.openUrl(method, uri);
-        request.headers.set('Authorization', 'Bearer $token');
+        activeRequest =
+            await _httpClient.openUrl(method, uri).timeout(_requestTimeout);
+        activeRequest.headers.set('Authorization', 'Bearer $token');
         if (contentType != null) {
-          request.headers.set('Content-Type', contentType);
+          activeRequest.headers.set('Content-Type', contentType);
         }
 
-        if (bodyBytes != null && bodyBytes.isNotEmpty) {
-          request.contentLength = bodyBytes.length;
-          request.add(bodyBytes);
+        final hasBody = bodyBytes != null && bodyBytes.isNotEmpty;
+        if (hasBody) {
+          activeRequest.contentLength = bodyBytes.length;
+          activeRequest.add(bodyBytes);
         }
 
-        final response = await request.close();
+        final response = await activeRequest
+            .close()
+            .timeout(hasBody ? _transferTimeout : _requestTimeout);
         final statusCode = response.statusCode;
 
-        final responseData =
-            await response.fold<List<int>>([], (p, e) => p..addAll(e));
+        final responseData = await response
+            .fold<List<int>>([], (p, e) => p..addAll(e))
+            .timeout(_transferTimeout);
+
+        if (statusCode == HttpStatus.partialContent) {
+          throw DriveStorageException(
+            type: defaultFailureType,
+            message:
+                'Google Drive returned unexpected partial content (HTTP 206)',
+          );
+        }
 
         if (statusCode >= 200 && statusCode < 300) {
+          if (response.headers.value(HttpHeaders.contentRangeHeader) != null) {
+            throw DriveStorageException(
+              type: defaultFailureType,
+              message:
+                  'Google Drive returned unexpected partial Content-Range response',
+            );
+          }
+
+          final rawContentLengthHeader =
+              response.headers.value(HttpHeaders.contentLengthHeader)?.trim();
+          int? declaredContentLength;
+          if (rawContentLengthHeader != null &&
+              rawContentLengthHeader.isNotEmpty) {
+            declaredContentLength = int.tryParse(rawContentLengthHeader);
+            if (declaredContentLength == null || declaredContentLength < 0) {
+              throw DriveStorageException(
+                type: defaultFailureType,
+                message:
+                    'Google Drive HTTP response contained invalid Content-Length header "$rawContentLengthHeader"',
+              );
+            }
+          }
+
+          final contentEncoding = response.headers
+              .value(HttpHeaders.contentEncodingHeader)
+              ?.toLowerCase();
+          final isIdentityEncoding = contentEncoding == null ||
+              contentEncoding.isEmpty ||
+              contentEncoding == 'identity';
+          if (isIdentityEncoding &&
+              declaredContentLength != null &&
+              responseData.length != declaredContentLength) {
+            throw DriveStorageException(
+              type: defaultFailureType,
+              message:
+                  'Google Drive response truncated: expected $declaredContentLength bytes, received ${responseData.length}',
+            );
+          }
+
           return responseData;
         }
 
-        // Handle 401 Unauthorized or 403 Insufficient Scope with token/scope refresh attempt
-        if ((statusCode == 401 || statusCode == 403) && !attemptedAuthRefresh) {
+        // Handle 401 Unauthorized by clearing stale OAuth cache and refreshing once.
+        // HTTP 403 MUST NOT enter an auth retry loop; it proceeds straight to permissionDenied.
+        if (statusCode == 401 && !attemptedAuthRefresh) {
           attemptedAuthRefresh = true;
-          try {
-            await _googleSignIn.requestScopes([_driveScope]);
-          } catch (_) {}
-          continue;
+          if (_customTokenProvider == null) {
+            try {
+              final authClient = await _resolveAuthorizationClient();
+              if (_lastAccessToken != null && _lastAccessToken!.isNotEmpty) {
+                try {
+                  await authClient.clearAuthorizationToken(
+                    accessToken: _lastAccessToken!,
+                  );
+                } catch (_) {}
+              }
+              _lastAccessToken = null;
+
+              if (isNonInteractive || !promptUserForScope) {
+                // In non-interactive mode or when scope prompting is disabled, attempt silent token refresh without invoking interactive consent UI
+                final refreshed = await authClient.authorizationForScopes(
+                  const [_driveScope],
+                );
+                if (refreshed != null && refreshed.accessToken.isNotEmpty) {
+                  _lastAccessToken = refreshed.accessToken;
+                  continue; // Retry once with freshly renewed silent token
+                }
+              } else {
+                // Clear cache already executed above; retry once via _getFreshAccessToken(forceRefresh: true)
+                continue;
+              }
+            } catch (_) {}
+          }
+
+          if (isNonInteractive || !promptUserForScope) {
+            throw DriveStorageException(
+              type: DriveStorageErrorType.unauthenticated,
+              message: isNonInteractive
+                  ? 'Google Drive authentication token expired and could not be refreshed silently in background mode.'
+                  : 'Google Drive authorization is missing or expired.',
+            );
+          } else {
+            continue;
+          }
         }
 
         if (statusCode == 404) {
@@ -509,10 +1011,13 @@ class GoogleDriveBackupService implements BackupStorageAdapter {
         throw DriveStorageException(
           type: statusCode == 401
               ? DriveStorageErrorType.unauthenticated
-              : DriveStorageErrorType.uploadFailed,
+              : defaultFailureType,
           message: 'Google Drive HTTP API error status: $statusCode',
         );
       } catch (e) {
+        try {
+          activeRequest?.abort();
+        } catch (_) {}
         if (e is DriveStorageException) rethrow;
         if (attempt < maxAttempts) {
           await Future.delayed(Duration(milliseconds: 1000 * attempt));
@@ -520,8 +1025,9 @@ class GoogleDriveBackupService implements BackupStorageAdapter {
         }
         throw DriveStorageException(
           type: DriveStorageErrorType.networkUnavailable,
-          message:
-              'Network socket failure communicating with Google Drive: ${e.toString()}',
+          message: e is TimeoutException
+              ? 'Google Drive request timed out: ${e.toString()}'
+              : 'Network socket failure communicating with Google Drive: ${e.toString()}',
         );
       }
     }
@@ -540,6 +1046,91 @@ class GoogleDriveBackupService implements BackupStorageAdapter {
       if (seconds != null) return seconds * 1000;
     }
     return 1000 * (1 << (attempt - 1)); // 1s, 2s, 4s
+  }
+
+  static bool _matchesListedBackupIdentity({
+    required String fileUserIdHash,
+    required String? fileHashAlgorithm,
+    required String standardProviderUserIdHash,
+    required String standardFallbackUserIdHash,
+    required String legacyProviderUserIdHash,
+    required String legacyFallbackUserIdHash,
+  }) {
+    if (fileUserIdHash.isEmpty ||
+        !BackupIntegrity.isValidSha256Hex(fileUserIdHash)) {
+      return false;
+    }
+    if (fileHashAlgorithm == BackupFormat.standardHashAlgorithm) {
+      return fileUserIdHash == standardProviderUserIdHash ||
+          fileUserIdHash == standardFallbackUserIdHash;
+    }
+    if (fileHashAlgorithm == null || fileHashAlgorithm.isEmpty) {
+      return fileUserIdHash == standardProviderUserIdHash ||
+          fileUserIdHash == standardFallbackUserIdHash ||
+          fileUserIdHash == legacyProviderUserIdHash ||
+          fileUserIdHash == legacyFallbackUserIdHash;
+    }
+    return false;
+  }
+
+  static bool _verifyDownloadedArchiveSha256({
+    required List<int> mediaBytes,
+    required String expectedSha256,
+    required bool hasHashAlgorithmKey,
+    required String? expectedHashAlgorithm,
+  }) {
+    if (!BackupIntegrity.isValidSha256Hex(expectedSha256)) {
+      return false;
+    }
+    if (hasHashAlgorithmKey) {
+      if (expectedHashAlgorithm != BackupFormat.standardHashAlgorithm) {
+        return false;
+      }
+      if (BackupIntegrity.sha256Bytes(mediaBytes) != expectedSha256) {
+        return false;
+      }
+      return _hasMatchingManifestHashAlgorithm(mediaBytes);
+    }
+    if (BackupIntegrity.sha256Bytes(mediaBytes) == expectedSha256) {
+      return true;
+    }
+    if (_isPreP04LegacyArchiveBytes(mediaBytes)) {
+      return BackupIntegrity.legacyPreP04Sha256Bytes(mediaBytes) ==
+          expectedSha256;
+    }
+    return false;
+  }
+
+  static bool _hasMatchingManifestHashAlgorithm(List<int> mediaBytes) {
+    try {
+      final entries = ZipDecoder.decode(mediaBytes);
+      for (final entry in entries) {
+        if (entry.name == BackupFormat.manifestFileName) {
+          final manifest =
+              BackupManifest.fromJsonString(utf8.decode(entry.data));
+          if (!manifest.isStandardSha256) {
+            return false;
+          }
+        }
+      }
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static bool _isPreP04LegacyArchiveBytes(List<int> bytes) {
+    try {
+      final entries = ZipDecoder.decode(bytes);
+      for (final entry in entries) {
+        if (entry.name == BackupFormat.manifestFileName) {
+          final decoded = jsonDecode(utf8.decode(entry.data));
+          return decoded is Map<String, dynamic> &&
+              !decoded.containsKey('hashAlgorithm');
+        }
+      }
+    } catch (_) {}
+    return false;
   }
 
   static String _formatTimestamp(DateTime dt) {

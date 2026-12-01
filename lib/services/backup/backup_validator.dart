@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'attachment_uri_resolver.dart';
 import 'backup_format.dart';
 import 'backup_integrity.dart';
 import 'backup_manifest.dart';
@@ -56,9 +57,15 @@ class BackupValidator {
   ];
 
   /// Executes the complete 8-stage validation pipeline on an untrusted backup archive.
+  ///
+  /// For automatic backups, [toleratedMissingAttachments] may provide filenames of known
+  /// missing assets intentionally skipped during backup creation, preventing Stage 7 from
+  /// rejecting the backup as containing invalid dangling references.
   static Future<BackupValidationResult> validate({
     required BackupArchiveInput archiveInput,
     String? expectedProviderUserIdHash,
+    String? legacyExpectedProviderUserIdHash,
+    Set<String>? toleratedMissingAttachments,
   }) async {
     final errors = <BackupValidationError>[];
     final warnings = <BackupValidationWarning>[];
@@ -187,6 +194,16 @@ class BackupValidator {
       ));
     }
 
+    // Hash Algorithm Contract Inspection
+    if (!manifest.isLegacyHashFormat && !manifest.isStandardSha256) {
+      errors.add(BackupValidationError(
+        type: BackupValidationErrorType.invalidManifest,
+        message:
+            'Unsupported backup hashAlgorithm "${manifest.hashAlgorithm}" (expected ${BackupFormat.standardHashAlgorithm})',
+        targetPath: BackupFormat.manifestFileName,
+      ));
+    }
+
     if (errors.isNotEmpty) {
       return BackupValidationResult.failure(
         errors: errors,
@@ -199,13 +216,16 @@ class BackupValidator {
       );
     }
 
+    final useLegacyPreP04Hash = manifest.isLegacyHashFormat;
+
     // ── STAGE 4: Identity Inspection ─────────────────────────────────────────
     var identityStatus = BackupIdentityStatus.unknown;
-    if (expectedProviderUserIdHash != null &&
-        expectedProviderUserIdHash.isNotEmpty) {
+    final acceptedIdentityHash = useLegacyPreP04Hash
+        ? (legacyExpectedProviderUserIdHash ?? expectedProviderUserIdHash)
+        : expectedProviderUserIdHash;
+    if (acceptedIdentityHash != null && acceptedIdentityHash.isNotEmpty) {
       if (manifest.identity.provider == 'google') {
-        if (manifest.identity.providerUserIdHash ==
-            expectedProviderUserIdHash) {
+        if (manifest.identity.providerUserIdHash == acceptedIdentityHash) {
           identityStatus = BackupIdentityStatus.match;
         } else {
           identityStatus = BackupIdentityStatus.mismatch;
@@ -234,6 +254,12 @@ class BackupValidator {
         message: 'Manifest missing self-checksum entry in checksums map',
         targetPath: BackupFormat.manifestFileName,
       ));
+    } else if (!BackupIntegrity.isValidSha256Hex(declaredManifestChecksum)) {
+      errors.add(const BackupValidationError(
+        type: BackupValidationErrorType.checksumMismatch,
+        message: 'Manifest self-checksum has invalid SHA-256 digest format',
+        targetPath: BackupFormat.manifestFileName,
+      ));
     } else {
       final computedManifestChecksum = manifest.computeManifestChecksum();
       if (computedManifestChecksum != declaredManifestChecksum) {
@@ -253,24 +279,15 @@ class BackupValidator {
     ];
 
     for (final dataFile in dataFiles) {
-      final declaredHash = manifest.checksums[dataFile];
-      if (declaredHash == null) {
-        errors.add(BackupValidationError(
-          type: BackupValidationErrorType.missingChecksum,
-          message: 'Checksum entry missing for data payload file',
-          targetPath: dataFile,
-        ));
-      } else {
-        final bytes = archiveInput.getFileBytes(dataFile)!;
-        final computedHash = BackupIntegrity.sha256Bytes(bytes);
-        if (computedHash != declaredHash) {
-          errors.add(BackupValidationError(
-            type: BackupValidationErrorType.checksumMismatch,
-            message: 'SHA-256 checksum mismatch for payload file',
-            targetPath: dataFile,
-          ));
-        }
-      }
+      _verifyEntryChecksum(
+        entryPath: dataFile,
+        declaredHash: manifest.checksums[dataFile],
+        bytes: archiveInput.getFileBytes(dataFile)!,
+        useLegacyPreP04Hash: useLegacyPreP04Hash,
+        missingMessage: 'Checksum entry missing for data payload file',
+        mismatchMessage: 'SHA-256 checksum mismatch for payload file',
+        errors: errors,
+      );
     }
 
     // 5c. Verify Attachment Checksums
@@ -281,25 +298,16 @@ class BackupValidator {
         .toList();
 
     for (final attFile in attachmentFiles) {
-      final declaredHash = manifest.checksums[attFile];
-      if (declaredHash == null) {
-        errors.add(BackupValidationError(
-          type: BackupValidationErrorType.missingChecksum,
-          message:
-              'Attachment file present in archive without corresponding manifest checksum',
-          targetPath: attFile,
-        ));
-      } else {
-        final bytes = archiveInput.getFileBytes(attFile)!;
-        final computedHash = BackupIntegrity.sha256Bytes(bytes);
-        if (computedHash != declaredHash) {
-          errors.add(BackupValidationError(
-            type: BackupValidationErrorType.checksumMismatch,
-            message: 'SHA-256 checksum mismatch for attachment asset',
-            targetPath: attFile,
-          ));
-        }
-      }
+      _verifyEntryChecksum(
+        entryPath: attFile,
+        declaredHash: manifest.checksums[attFile],
+        bytes: archiveInput.getFileBytes(attFile)!,
+        useLegacyPreP04Hash: useLegacyPreP04Hash,
+        missingMessage:
+            'Attachment file present in archive without corresponding manifest checksum',
+        mismatchMessage: 'SHA-256 checksum mismatch for attachment asset',
+        errors: errors,
+      );
     }
 
     if (errors.isNotEmpty) {
@@ -444,31 +452,78 @@ class BackupValidator {
       final content = map['content'] as String? ?? '';
       final rawAtts = map['attachments'] as List? ?? [];
 
-      final referencedFilenames = <String>{};
+      final referencedRefs = <({String relativePath, String filename})>[];
+      final seenRefKeys = <String>{};
+
+      void addAttachmentRef(String rawAttachmentUri) {
+        final trimmed = rawAttachmentUri.trim();
+        if (!trimmed
+            .toLowerCase()
+            .startsWith(BackupFormat.attachmentSchemePrefix)) {
+          return;
+        }
+        final parsed = AttachmentUriResolver.parse(trimmed);
+        final rawTail =
+            trimmed.substring(BackupFormat.attachmentSchemePrefix.length);
+        final relPath = parsed.relativePath.isNotEmpty
+            ? parsed.relativePath
+            : (parsed.filename.isNotEmpty ? parsed.filename : rawTail);
+        final fname = parsed.filename.isNotEmpty ? parsed.filename : relPath;
+        if (relPath.isEmpty) return;
+        if (seenRefKeys.add('$relPath|$fname')) {
+          referencedRefs.add((relativePath: relPath, filename: fname));
+        }
+      }
+
+      final mdImages = AttachmentUriResolver.findMarkdownImages(content);
+      for (final img in mdImages) {
+        addAttachmentRef(img.destination);
+      }
+
+      // Preserve fallback matching for bare attachment:// tokens outside Markdown image links.
       final reg = RegExp(r'attachment://([^\s\)\"]+)');
       for (final match in reg.allMatches(content)) {
-        referencedFilenames.add(match.group(1)!);
+        final insideMarkdownImage = mdImages.any(
+          (img) => match.start >= img.start && match.start < img.end,
+        );
+        if (insideMarkdownImage) continue;
+        addAttachmentRef(
+            '${BackupFormat.attachmentSchemePrefix}${match.group(1)!}');
       }
 
       for (final attMap in rawAtts) {
         if (attMap is Map) {
-          final pathStr =
-              attMap['path'] as String? ?? attMap['url'] as String? ?? '';
-          if (pathStr.startsWith(BackupFormat.attachmentSchemePrefix)) {
-            referencedFilenames.add(
-                pathStr.substring(BackupFormat.attachmentSchemePrefix.length));
+          for (final key in const ['path', 'url']) {
+            final rawVal = (attMap[key] as String? ?? '').trim();
+            if (rawVal.isNotEmpty) {
+              addAttachmentRef(rawVal);
+            }
           }
         }
       }
 
-      for (final filename in referencedFilenames) {
-        final expectedArchivePath =
-            '${BackupFormat.attachmentsDirectory}/$filename';
-        if (!archiveInput.hasFile(expectedArchivePath)) {
+      for (final ref in referencedRefs) {
+        final decodedRel =
+            AttachmentUriResolver.decodeUriPathIfValid(ref.relativePath);
+        if (toleratedMissingAttachments != null &&
+            (toleratedMissingAttachments.contains(ref.relativePath) ||
+                toleratedMissingAttachments.contains(ref.filename) ||
+                toleratedMissingAttachments.contains(decodedRel))) {
+          continue;
+        }
+
+        final candidateKeys = <String>{
+          '${BackupFormat.attachmentsDirectory}/${ref.relativePath}',
+          '${BackupFormat.attachmentsDirectory}/$decodedRel',
+        };
+        final existsInArchive = candidateKeys.any(archiveInput.hasFile);
+        if (!existsInArchive) {
+          final expectedArchivePath =
+              '${BackupFormat.attachmentsDirectory}/${ref.relativePath}';
           errors.add(BackupValidationError(
             type: BackupValidationErrorType.invalidAttachmentReference,
             message:
-                'Dangling attachment reference "$filename" missing in archive',
+                'Dangling attachment reference "${ref.relativePath}" missing in archive',
             targetPath: expectedArchivePath,
           ));
         }
@@ -545,5 +600,45 @@ class BackupValidator {
       manifest: manifest,
       warnings: warnings,
     );
+  }
+
+  static void _verifyEntryChecksum({
+    required String entryPath,
+    required String? declaredHash,
+    required List<int> bytes,
+    required bool useLegacyPreP04Hash,
+    required String missingMessage,
+    required String mismatchMessage,
+    required List<BackupValidationError> errors,
+  }) {
+    if (declaredHash == null || declaredHash.isEmpty) {
+      errors.add(BackupValidationError(
+        type: BackupValidationErrorType.missingChecksum,
+        message: missingMessage,
+        targetPath: entryPath,
+      ));
+      return;
+    }
+
+    if (!BackupIntegrity.isValidSha256Hex(declaredHash)) {
+      errors.add(BackupValidationError(
+        type: BackupValidationErrorType.checksumMismatch,
+        message: '$mismatchMessage (invalid SHA-256 digest format)',
+        targetPath: entryPath,
+      ));
+      return;
+    }
+
+    final computedHash = BackupIntegrity.hashBytesForAlgorithm(
+      bytes,
+      useLegacyPreP04: useLegacyPreP04Hash,
+    );
+    if (computedHash != declaredHash) {
+      errors.add(BackupValidationError(
+        type: BackupValidationErrorType.checksumMismatch,
+        message: mismatchMessage,
+        targetPath: entryPath,
+      ));
+    }
   }
 }

@@ -45,6 +45,9 @@ class RestoreResult {
   final BackupValidationResult? validationResult;
   final String? safetySnapshotPath;
   final bool verificationPassed;
+  final int lockedNoteCount;
+  final int unrecoverableLockedNoteCount;
+  final List<String> warnings;
   final RestoreError? error;
 
   const RestoreResult({
@@ -59,19 +62,27 @@ class RestoreResult {
     this.validationResult,
     this.safetySnapshotPath,
     this.verificationPassed = false,
+    this.lockedNoteCount = 0,
+    this.unrecoverableLockedNoteCount = 0,
+    this.warnings = const [],
     this.error,
   });
+
+  bool get hasWarnings => warnings.isNotEmpty;
+  bool get hasUnrecoverableLockedNotes => unrecoverableLockedNoteCount > 0;
 
   factory RestoreResult.failure({
     required RestoreError error,
     BackupValidationResult? validationResult,
     String? safetySnapshotPath,
+    List<String> warnings = const [],
   }) {
     return RestoreResult(
       success: false,
       error: error,
       validationResult: validationResult,
       safetySnapshotPath: safetySnapshotPath,
+      warnings: warnings,
     );
   }
 
@@ -85,6 +96,9 @@ class RestoreResult {
     required BackupIdentityStatus identityStatus,
     required BackupValidationResult validationResult,
     required String safetySnapshotPath,
+    int lockedNoteCount = 0,
+    int unrecoverableLockedNoteCount = 0,
+    List<String> warnings = const [],
   }) {
     return RestoreResult(
       success: true,
@@ -98,6 +112,9 @@ class RestoreResult {
       validationResult: validationResult,
       safetySnapshotPath: safetySnapshotPath,
       verificationPassed: true,
+      lockedNoteCount: lockedNoteCount,
+      unrecoverableLockedNoteCount: unrecoverableLockedNoteCount,
+      warnings: warnings,
     );
   }
 }

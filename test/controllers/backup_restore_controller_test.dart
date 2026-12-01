@@ -6,15 +6,20 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 import 'package:quick_notes/controllers/backup_restore_controller.dart';
+import 'package:quick_notes/models/auto_backup_config.dart';
+import 'package:quick_notes/models/auto_backup_frequency.dart';
 import 'package:quick_notes/models/folder.dart';
 import 'package:quick_notes/models/note.dart';
 import 'package:quick_notes/models/session_type.dart';
 import 'package:quick_notes/repositories/folders_repository.dart';
 import 'package:quick_notes/repositories/notes_repository.dart';
 import 'package:quick_notes/repositories/tasks_repository.dart';
+import 'package:quick_notes/repositories/auto_backup_settings_repository.dart';
 import 'package:quick_notes/repositories/user_identity_repository.dart';
+import 'package:quick_notes/services/backup/auto_backup_scheduler.dart';
 import 'package:quick_notes/services/backup/backup_engine.dart';
 import 'package:quick_notes/services/backup/backup_manifest.dart';
+import 'package:quick_notes/services/backup/backup_operation_lock.dart';
 import 'package:quick_notes/services/backup/backup_storage_adapter.dart';
 import 'package:quick_notes/services/backup/drive_storage_exception.dart';
 import 'package:quick_notes/services/backup/remote_backup_metadata.dart';
@@ -121,6 +126,43 @@ class MockTestStorageAdapter implements BackupStorageAdapter {
   }
 }
 
+class FakeAutoBackupScheduler extends AutoBackupScheduler {
+  final List<String> scheduledUsers = [];
+  final List<String> cancelledUsers = [];
+  final List<String> handledUsers = [];
+  bool isAndroidFlag = true;
+
+  @override
+  bool get isAndroid => isAndroidFlag;
+
+  @override
+  Future<bool> scheduleForUser(String userId) async {
+    scheduledUsers.add(userId);
+    return true;
+  }
+
+  @override
+  Future<void> cancelForUser(String userId) async {
+    cancelledUsers.add(userId);
+  }
+
+  @override
+  Future<void> handleFrequencyChanged(String userId) async {
+    handledUsers.add(userId);
+  }
+}
+
+class FailingAutoBackupSettingsRepository
+    extends AutoBackupSettingsRepository {
+  @override
+  Future<AutoBackupConfig> updateFrequency(
+    String userId,
+    AutoBackupFrequency newFrequency,
+  ) async {
+    throw Exception('Simulated persistence failure during updateFrequency');
+  }
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -223,7 +265,8 @@ void main() {
     );
   });
 
-  tearDown(() {
+  tearDown(() async {
+    await BackupOperationLock().release();
     if (tempTestDir.existsSync()) {
       tempTestDir.deleteSync(recursive: true);
     }
@@ -290,10 +333,18 @@ void main() {
       expect(controller.lastLocalBackupResult, equals(result));
     });
 
-    test('4. Upload cloud backup fails if no local backup has been created', () async {
-      final meta = await controller.uploadCloudBackup();
-      expect(meta, isNull);
-      expect(controller.errorMessage, equals('Create a local backup before uploading it to Google Drive.'));
+    test('4. Upload cloud backup creates a fresh snapshot and succeeds even without prior local backup', () async {
+      final f = Folder(id: 'f_direct_1', userId: testUserId, name: 'Direct Folder', createdAt: DateTime.now());
+      await foldersRepo.insertFolder(f);
+
+      final meta = await controller.uploadCloudBackup(
+        customBackupDir: tempBackupDir,
+        customDocumentsDir: tempDocsDir,
+      );
+      expect(meta, isNotNull);
+      expect(meta!.folderCount, equals(1));
+      expect(controller.errorMessage, isNull);
+      expect(controller.lastUploadedCloudBackup, equals(meta));
       expect(controller.operationState, equals(BackupOperationState.idle));
     });
 
@@ -510,6 +561,335 @@ void main() {
       expect(controller.errorMessage, isNull);
       expect(controller.operationState, equals(BackupOperationState.idle));
       expect(controller.isIdle, isTrue);
+    });
+
+    test('13. createLocalBackup is blocked when BackupOperationLock is held by automatic backup', () async {
+      final lockAcquired = await BackupOperationLock().acquire(
+        operation: 'auto_backup',
+        userId: testUserId,
+      );
+      expect(lockAcquired, isTrue);
+
+      final result = await controller.createLocalBackup(
+        customBackupDir: tempBackupDir,
+        customDocumentsDir: tempDocsDir,
+      );
+
+      expect(result, isNull);
+      expect(controller.errorMessage, contains('Another backup or restore operation is currently in progress'));
+      expect(controller.isIdle, isTrue);
+
+      await BackupOperationLock().release();
+    });
+
+    test('14. uploadCloudBackup is blocked when BackupOperationLock is held by automatic backup', () async {
+      final lockAcquired = await BackupOperationLock().acquire(
+        operation: 'auto_backup',
+        userId: testUserId,
+      );
+      expect(lockAcquired, isTrue);
+
+      final result = await controller.uploadCloudBackup();
+
+      expect(result, isNull);
+      expect(controller.errorMessage, contains('Another backup or restore operation is currently in progress'));
+      expect(controller.isIdle, isTrue);
+
+      await BackupOperationLock().release();
+    });
+
+    test('15. restoreBackup is blocked when BackupOperationLock is held by automatic backup', () async {
+      final lockAcquired = await BackupOperationLock().acquire(
+        operation: 'auto_backup',
+        userId: testUserId,
+      );
+      expect(lockAcquired, isTrue);
+
+      final result = await controller.restoreBackup(
+        backupFilePath: p.join(tempBackupDir.path, 'nonexistent.qnb'),
+      );
+
+      expect(result, isNull);
+      expect(controller.errorMessage, contains('Another backup or restore operation is currently in progress'));
+      expect(controller.isIdle, isTrue);
+
+      await BackupOperationLock().release();
+    });
+
+    test('16. deleteCloudBackup is blocked when BackupOperationLock is held by automatic backup', () async {
+      final lockAcquired = await BackupOperationLock().acquire(
+        operation: 'auto_backup',
+        userId: testUserId,
+      );
+      expect(lockAcquired, isTrue);
+
+      final result = await controller.deleteCloudBackup('dummy_file_id');
+
+      expect(result, isFalse);
+      expect(controller.errorMessage, contains('Another backup or restore operation is currently in progress'));
+      expect(controller.isIdle, isTrue);
+
+      await BackupOperationLock().release();
+    });
+
+    test('17. downloadAndRestoreCloudBackup is blocked when BackupOperationLock is held by automatic backup', () async {
+      final lockAcquired = await BackupOperationLock().acquire(
+        operation: 'auto_backup',
+        userId: testUserId,
+      );
+      expect(lockAcquired, isTrue);
+
+      final result = await controller.downloadAndRestoreCloudBackup(
+        remoteFileId: 'dummy_file_id',
+        tempDownloadDir: tempBackupDir,
+      );
+
+      expect(result, isNull);
+      expect(controller.errorMessage, contains('Another backup or restore operation is currently in progress'));
+      expect(controller.isIdle, isTrue);
+
+      await BackupOperationLock().release();
+    });
+
+    test('18. Controller operations release BackupOperationLock on completion', () async {
+      expect(BackupOperationLock().isLocked, isFalse);
+
+      final result = await controller.createLocalBackup(
+        customBackupDir: tempBackupDir,
+        customDocumentsDir: tempDocsDir,
+      );
+      expect(result, isNotNull);
+      expect(result!.success, isTrue);
+
+      // Verify lock was released
+      expect(BackupOperationLock().isLocked, isFalse);
+
+      // Verify another operation can acquire immediately
+      final lockAcquired = await BackupOperationLock().acquire(
+        operation: 'test_after_release',
+        userId: testUserId,
+      );
+      expect(lockAcquired, isTrue);
+      await BackupOperationLock().release();
+    });
+
+    // ── STEP 7: AUTOMATIC BACKUP SETTINGS UI TESTS ──────────────────────────
+    test('19. Configuration loading loads correct config for active user', () async {
+      const user19 = 'user_step7_19';
+      await sessionManager.saveSession(userId: user19, sessionType: SessionType.google);
+      final fakeScheduler = FakeAutoBackupScheduler();
+      final settingsRepo = AutoBackupSettingsRepository();
+      await settingsRepo.updateFrequency(user19, AutoBackupFrequency.weekly);
+
+      final ctrl = BackupRestoreController(
+        backupEngine: backupEngine,
+        restoreEngine: restoreEngine,
+        storageAdapter: storageAdapter,
+        sessionManager: sessionManager,
+        autoBackupSettingsRepository: settingsRepo,
+        autoBackupScheduler: fakeScheduler,
+      );
+
+      expect(ctrl.autoBackupConfig, isNull);
+      await ctrl.loadAutoBackupConfig();
+
+      expect(ctrl.autoBackupConfig, isNotNull);
+      expect(ctrl.autoBackupConfig!.userId, equals(user19));
+      expect(ctrl.isAutoBackupEnabled, isTrue);
+      expect(ctrl.autoBackupFrequency, equals(AutoBackupFrequency.weekly));
+    });
+
+    test('20. setAutoBackupEnabled(true) persists enabled config and updates scheduler without immediate backup', () async {
+      const user20 = 'user_step7_20';
+      await sessionManager.saveSession(userId: user20, sessionType: SessionType.google);
+      final fakeScheduler = FakeAutoBackupScheduler();
+      final settingsRepo = AutoBackupSettingsRepository();
+      final ctrl = BackupRestoreController(
+        backupEngine: backupEngine,
+        restoreEngine: restoreEngine,
+        storageAdapter: storageAdapter,
+        sessionManager: sessionManager,
+        autoBackupSettingsRepository: settingsRepo,
+        autoBackupScheduler: fakeScheduler,
+      );
+
+      await ctrl.loadAutoBackupConfig();
+      expect(ctrl.isAutoBackupEnabled, isFalse);
+
+      final success = await ctrl.setAutoBackupEnabled(true);
+      expect(success, isTrue);
+      expect(ctrl.isAutoBackupEnabled, isTrue);
+      expect(ctrl.autoBackupFrequency, equals(AutoBackupFrequency.daily));
+
+      // Scheduler was updated via handleFrequencyChanged
+      expect(fakeScheduler.handledUsers, contains(user20));
+
+      // No immediate backup was executed
+      expect(ctrl.lastLocalBackupResult, isNull);
+      expect(ctrl.operationState, equals(BackupOperationState.idle));
+    });
+
+    test('21. setAutoBackupEnabled(false) persists disabled config, cancels scheduler, and leaves existing backups untouched', () async {
+      const user21 = 'user_step7_21';
+      await sessionManager.saveSession(userId: user21, sessionType: SessionType.google);
+      final fakeScheduler = FakeAutoBackupScheduler();
+      final settingsRepo = AutoBackupSettingsRepository();
+      await settingsRepo.updateFrequency(user21, AutoBackupFrequency.daily);
+
+      // Create a local backup beforehand
+      final initialBackup = await controller.createLocalBackup(
+        customBackupDir: tempBackupDir,
+        customDocumentsDir: tempDocsDir,
+      );
+      expect(initialBackup, isNotNull);
+      final backupFile = File(initialBackup!.filePath!);
+      expect(backupFile.existsSync(), isTrue);
+
+      final ctrl = BackupRestoreController(
+        backupEngine: backupEngine,
+        restoreEngine: restoreEngine,
+        storageAdapter: storageAdapter,
+        sessionManager: sessionManager,
+        autoBackupSettingsRepository: settingsRepo,
+        autoBackupScheduler: fakeScheduler,
+      );
+
+      await ctrl.loadAutoBackupConfig();
+      expect(ctrl.isAutoBackupEnabled, isTrue);
+
+      final success = await ctrl.setAutoBackupEnabled(false);
+      expect(success, isTrue);
+      expect(ctrl.isAutoBackupEnabled, isFalse);
+      expect(ctrl.autoBackupFrequency, equals(AutoBackupFrequency.off));
+
+      // Scheduler was notified of frequency change to off
+      expect(fakeScheduler.handledUsers, contains(user21));
+
+      // Existing backup file is completely untouched
+      expect(backupFile.existsSync(), isTrue);
+    });
+
+    test('22. Frequency change Daily -> Weekly and Weekly -> Monthly persists new frequency and updates scheduler', () async {
+      const user22 = 'user_step7_22';
+      await sessionManager.saveSession(userId: user22, sessionType: SessionType.google);
+      final fakeScheduler = FakeAutoBackupScheduler();
+      final settingsRepo = AutoBackupSettingsRepository();
+      final ctrl = BackupRestoreController(
+        backupEngine: backupEngine,
+        restoreEngine: restoreEngine,
+        storageAdapter: storageAdapter,
+        sessionManager: sessionManager,
+        autoBackupSettingsRepository: settingsRepo,
+        autoBackupScheduler: fakeScheduler,
+      );
+
+      await ctrl.loadAutoBackupConfig();
+      await ctrl.updateAutoBackupFrequency(AutoBackupFrequency.daily);
+      expect(ctrl.autoBackupFrequency, equals(AutoBackupFrequency.daily));
+      expect(fakeScheduler.handledUsers.length, equals(1));
+
+      // Daily -> Weekly
+      await ctrl.updateAutoBackupFrequency(AutoBackupFrequency.weekly);
+      expect(ctrl.autoBackupFrequency, equals(AutoBackupFrequency.weekly));
+      expect(fakeScheduler.handledUsers.length, equals(2));
+
+      // Weekly -> Monthly
+      await ctrl.updateAutoBackupFrequency(AutoBackupFrequency.monthly);
+      expect(ctrl.autoBackupFrequency, equals(AutoBackupFrequency.monthly));
+      expect(fakeScheduler.handledUsers.length, equals(3));
+
+      // Verify persisted state in repository
+      final savedConfig = await settingsRepo.getConfig(user22);
+      expect(savedConfig.frequency, equals(AutoBackupFrequency.monthly));
+      expect(savedConfig.isEnabled, isTrue);
+    });
+
+    test('23. Failure ordering: If configuration persistence fails, scheduler changes are not applied', () async {
+      const user23 = 'user_step7_23';
+      await sessionManager.saveSession(userId: user23, sessionType: SessionType.google);
+      final fakeScheduler = FakeAutoBackupScheduler();
+      final failingRepo = FailingAutoBackupSettingsRepository();
+      final ctrl = BackupRestoreController(
+        backupEngine: backupEngine,
+        restoreEngine: restoreEngine,
+        storageAdapter: storageAdapter,
+        sessionManager: sessionManager,
+        autoBackupSettingsRepository: failingRepo,
+        autoBackupScheduler: fakeScheduler,
+      );
+
+      final success = await ctrl.updateAutoBackupFrequency(AutoBackupFrequency.weekly);
+
+      expect(success, isFalse);
+      expect(ctrl.errorMessage, contains('Failed to save automatic backup settings'));
+      // Scheduler was NEVER called because persistence failed
+      expect(fakeScheduler.handledUsers, isEmpty);
+      expect(fakeScheduler.scheduledUsers, isEmpty);
+    });
+
+    test('24. User isolation: Switching active user loads new user config and does not leak previous user config', () async {
+      final fakeScheduler = FakeAutoBackupScheduler();
+      final settingsRepo = AutoBackupSettingsRepository();
+
+      const userA = 'user_alpha';
+      const userB = 'user_beta';
+
+      await settingsRepo.updateFrequency(userA, AutoBackupFrequency.daily);
+      await settingsRepo.updateFrequency(userB, AutoBackupFrequency.monthly);
+
+      // 1. User A is active
+      await sessionManager.saveSession(userId: userA, sessionType: SessionType.google);
+      final ctrl = BackupRestoreController(
+        backupEngine: backupEngine,
+        restoreEngine: restoreEngine,
+        storageAdapter: storageAdapter,
+        sessionManager: sessionManager,
+        autoBackupSettingsRepository: settingsRepo,
+        autoBackupScheduler: fakeScheduler,
+      );
+
+      await ctrl.loadAutoBackupConfig();
+      expect(ctrl.autoBackupConfig!.userId, equals(userA));
+      expect(ctrl.autoBackupFrequency, equals(AutoBackupFrequency.daily));
+
+      // 2. Switch to User B
+      await sessionManager.saveSession(userId: userB, sessionType: SessionType.google);
+      await ctrl.loadAutoBackupConfig();
+
+      expect(ctrl.autoBackupConfig!.userId, equals(userB));
+      expect(ctrl.autoBackupFrequency, equals(AutoBackupFrequency.monthly));
+      expect(ctrl.autoBackupConfig!.userId, isNot(equals(userA)));
+    });
+
+    test('25. Re-authentication: status reauthRequired is represented in state without initiating interactive auth', () async {
+      const user25 = 'user_step7_25';
+      await sessionManager.saveSession(userId: user25, sessionType: SessionType.google);
+      final fakeScheduler = FakeAutoBackupScheduler();
+      final settingsRepo = AutoBackupSettingsRepository();
+
+      await settingsRepo.updateFrequency(user25, AutoBackupFrequency.daily);
+      await settingsRepo.updateBackupStatus(
+        userId: user25,
+        status: AutoBackupStatus.reauthRequired,
+        failureReason: 'Google OAuth token expired',
+      );
+
+      final ctrl = BackupRestoreController(
+        backupEngine: backupEngine,
+        restoreEngine: restoreEngine,
+        storageAdapter: storageAdapter,
+        sessionManager: sessionManager,
+        autoBackupSettingsRepository: settingsRepo,
+        autoBackupScheduler: fakeScheduler,
+      );
+
+      await ctrl.loadAutoBackupConfig();
+      expect(ctrl.autoBackupConfig!.status, equals(AutoBackupStatus.reauthRequired));
+      // AutoBackupConfig.sanitizeFailureReason strips 'token' and returns sanitized auth error
+      expect(ctrl.autoBackupConfig!.lastFailureReason,
+          equals('Authentication error occurred. Please reconnect your account.'));
+      // Non-interactive: does not touch storage adapter auth or throw
+      expect(ctrl.operationState, equals(BackupOperationState.idle));
     });
   });
 }

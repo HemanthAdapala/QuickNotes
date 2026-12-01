@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:google_fonts/google_fonts.dart';
+import 'package:google_sign_in/google_sign_in.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
@@ -16,12 +17,14 @@ import 'package:quick_notes/repositories/user_identity_repository.dart';
 import 'package:quick_notes/services/backup/backup_engine.dart';
 import 'package:quick_notes/services/backup/backup_manifest.dart';
 import 'package:quick_notes/services/backup/backup_result.dart';
+import 'package:quick_notes/services/backup/google_drive_backup_service.dart';
 import 'package:quick_notes/services/backup/restore_engine.dart';
 import 'package:quick_notes/services/database_service.dart';
 import 'package:quick_notes/services/session_manager.dart';
 import 'package:quick_notes/views/screens/backup_restore_screen.dart';
 
 import '../controllers/backup_restore_controller_test.dart';
+import '../services/google_drive_backup_service_test.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -147,12 +150,13 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      expect(find.text('Backup & Restore'), findsOneWidget);
-      expect(find.text('STATUS'), findsOneWidget);
-      expect(find.text('LOCAL BACKUP'), findsOneWidget);
+      expect(find.text('Backup & Sync'), findsOneWidget);
+      expect(find.text('GOOGLE DRIVE'), findsOneWidget);
+      expect(find.text('AUTOMATIC BACKUP'), findsOneWidget);
+      expect(find.text('CREATE LOCAL BACKUP'), findsOneWidget);
       expect(find.text('CLOUD BACKUP'), findsOneWidget);
       expect(find.text('RESTORE DATA'), findsOneWidget);
-      expect(find.text('Create Local Backup'), findsNWidgets(2)); // Title & Button label
+      expect(find.text('Create Local Backup'), findsOneWidget);
       expect(find.text('Back Up to Drive'), findsOneWidget);
       expect(find.text('Restore Local File'), findsOneWidget);
     });
@@ -180,7 +184,7 @@ void main() {
       expect(find.textContaining('Local backup created successfully'), findsOneWidget);
     });
 
-    testWidgets('3. Tapping Back Up to Drive without local backup displays error banner', (WidgetTester tester) async {
+    testWidgets('3. Tapping Back Up to Drive without prior local backup captures fresh snapshot and succeeds directly', (WidgetTester tester) async {
       await tester.pumpWidget(
         MaterialApp(
           home: BackupRestoreScreen(controller: controller),
@@ -189,11 +193,23 @@ void main() {
       await tester.pumpAndSettle();
 
       final uploadButton = find.text('Back Up to Drive');
-      expect(uploadButton, findsOneWidget);
-      await tester.tap(uploadButton);
+      await tester.dragUntilVisible(
+        uploadButton,
+        find.byType(SingleChildScrollView),
+        const Offset(0, -100),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.runAsync(() async {
+        await tester.tap(uploadButton);
+        // Allow async SQLite + BackupEngine + mock Drive upload to settle
+        await Future<void>.delayed(const Duration(milliseconds: 250));
+      });
       await tester.pump();
 
-      expect(find.textContaining('Create a local backup before uploading it to Google Drive.'), findsOneWidget);
+      expect(controller.lastUploadedCloudBackup, isNotNull);
+      expect(controller.errorMessage, isNull);
+      expect(find.textContaining('Create a local backup before uploading'), findsNothing);
     });
 
     testWidgets('4. Tapping Back Up to Drive with local backup uploads and renders cloud metadata', (WidgetTester tester) async {
@@ -264,7 +280,64 @@ void main() {
       await tester.pump();
 
       expect(find.textContaining('AVAILABLE CLOUD BACKUPS'), findsOneWidget);
-      expect(find.textContaining('12 Notes · 3 Folders · 5 Tasks · 2 Attachments'), findsOneWidget);
+      expect(find.textContaining('12 Notes · 3 Folders · 5 Tasks · 5 B'), findsOneWidget);
+    });
+
+    testWidgets('6. Google Drive row shows Permission Required when unauthorized and connects on tap', (WidgetTester tester) async {
+      final fakeAuthClient = FakeGoogleSignInAuthorizationClient(
+        authorizedToken: null,
+        exceptionOnAuthorizeScopes: const GoogleSignInException(
+          code: GoogleSignInExceptionCode.canceled,
+          description: 'User denied Drive access',
+        ),
+      );
+      final driveService = GoogleDriveBackupService(
+        authorizationClient: fakeAuthClient,
+        sessionManager: sessionManager,
+      );
+      final driveController = BackupRestoreController(
+        backupEngine: backupEngine,
+        restoreEngine: restoreEngine,
+        storageAdapter: driveService,
+        sessionManager: sessionManager,
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: BackupRestoreScreen(controller: driveController),
+        ),
+      );
+      await tester.runAsync(() async {
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      });
+      await tester.pump();
+
+      // Silent status check shows Permission Required without prompting
+      expect(fakeAuthClient.authorizeScopesCalled, isFalse);
+      expect(find.text('Permission Required'), findsOneWidget);
+      expect(find.text('Connected'), findsNothing);
+
+      // Tapping row when user denies keeps Permission Required
+      await tester.runAsync(() async {
+        await tester.tap(find.text('Permission Required'), warnIfMissed: false);
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      });
+      await tester.pump();
+
+      expect(fakeAuthClient.authorizeScopesCalled, isTrue);
+      expect(find.text('Permission Required'), findsOneWidget);
+
+      // User retries and grants permission -> Connected
+      fakeAuthClient.exceptionOnAuthorizeScopes = null;
+      fakeAuthClient.tokenToGrantOnAuthorize = 'ya29.ui_granted';
+      await tester.runAsync(() async {
+        await tester.tap(find.text('Permission Required'), warnIfMissed: false);
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      });
+      await tester.pump();
+
+      expect(find.text('Connected'), findsOneWidget);
+      expect(find.text('Permission Required'), findsNothing);
     });
   });
 }

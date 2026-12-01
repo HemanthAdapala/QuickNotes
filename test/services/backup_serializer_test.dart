@@ -19,7 +19,7 @@ void main() {
     test('1. BackupFormat constants and format version rules', () {
       expect(BackupFormat.formatVersion, equals(1));
       expect(BackupFormat.databaseSchemaVersion, equals(18));
-      expect(BackupFormat.defaultAppVersion, equals('1.1.0+2'));
+      expect(BackupFormat.defaultAppVersion, equals('1.1.8+10'));
       expect(BackupFormat.isSupportedFormatVersion(1), isTrue);
       expect(BackupFormat.isSupportedFormatVersion(2), isFalse);
     });

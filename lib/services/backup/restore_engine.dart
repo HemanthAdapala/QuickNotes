@@ -9,6 +9,8 @@ import 'package:uuid/uuid.dart';
 import '../../models/folder.dart';
 import '../database_service.dart';
 import '../session_manager.dart';
+import '../vault_service.dart';
+import 'attachment_uri_resolver.dart';
 import 'backup_engine.dart';
 import 'backup_format.dart';
 import 'backup_integrity.dart';
@@ -73,8 +75,11 @@ class RestoreEngine {
       );
     }
 
+    Directory? docsDir;
     Directory? tempWorkspace;
     Directory? attachmentRollbackWorkspace;
+    final stagedNewAttachmentFiles = <File>[];
+    final stagedNewPathsNormalized = <String>{};
     String? safetySnapshotPath;
     String? previousSyncCursor;
 
@@ -83,8 +88,10 @@ class RestoreEngine {
       final zipBytes = backupFile.readAsBytesSync();
       final archiveInput = BackupArchiveInput.fromZipBytes(zipBytes);
 
-      String? expectedProviderUserIdHash =
+      String expectedProviderUserIdHash =
           BackupIntegrity.sha256String(activeUserId);
+      String legacyExpectedProviderUserIdHash =
+          BackupIntegrity.legacyPreP04Sha256String(activeUserId);
       final db = await _dbService.database;
 
       final identityMaps = await db.query(
@@ -97,12 +104,15 @@ class RestoreEngine {
       if (identityMaps.isNotEmpty) {
         final pUserId = identityMaps.first['providerUserId'] as String? ?? '';
         expectedProviderUserIdHash = BackupIntegrity.sha256String(pUserId);
+        legacyExpectedProviderUserIdHash =
+            BackupIntegrity.legacyPreP04Sha256String(pUserId);
       }
 
       // Gate 1: BackupValidator Check (Strict Schema v18 & Format v1 Check)
       final validationResult = await BackupValidator.validate(
         archiveInput: archiveInput,
         expectedProviderUserIdHash: expectedProviderUserIdHash,
+        legacyExpectedProviderUserIdHash: legacyExpectedProviderUserIdHash,
       );
 
       if (!validationResult.isValid) {
@@ -131,8 +141,7 @@ class RestoreEngine {
       }
 
       // Gate 3: Create Isolated Restore Workspace & Stage JSON Payloads
-      final docsDir =
-          customDocumentsDir ?? await getApplicationDocumentsDirectory();
+      docsDir = customDocumentsDir ?? await getApplicationDocumentsDirectory();
       tempWorkspace = Directory(
           p.join(docsDir.path, 'restore_workspace_${const Uuid().v4()}'));
       tempWorkspace.createSync(recursive: true);
@@ -164,10 +173,12 @@ class RestoreEngine {
 
       final sortedFolders = _topologicalSortFolders(restoredFolders);
 
-      // Gate 4: Create Pre-Restore Safety Snapshot
+      // Gate 4: Create Pre-Restore Safety Snapshot (automatic mode tolerates
+      // missing local attachment binaries so valid restores are never blocked).
       final snapshotResult = await _backupEngine.createBackup(
         customDocumentsDir: docsDir,
         customBackupDir: Directory(p.join(docsDir.path, 'backups')),
+        mode: BackupMode.automatic,
       );
 
       if (!snapshotResult.success) {
@@ -191,6 +202,9 @@ class RestoreEngine {
           docsDir: docsDir, rollbackDir: attachmentRollbackWorkspace);
 
       // ── STAGE 2: STAGE NEW ATTACHMENTS (Before SQLite Commit) ───────────
+      if (customDocumentsDir == null) {
+        AttachmentUriResolver.setResolvedDocumentsDir(docsDir.path);
+      }
       final attachmentFiles = archiveInput.entries.keys
           .where((k) =>
               k.startsWith('${BackupFormat.attachmentsDirectory}/') &&
@@ -209,6 +223,11 @@ class RestoreEngine {
           ];
 
           for (final target in targetCandidates) {
+            final normTargetPath = p.normalize(target.path);
+            if (!target.existsSync() &&
+                stagedNewPathsNormalized.add(normTargetPath)) {
+              stagedNewAttachmentFiles.add(target);
+            }
             if (!target.parent.existsSync()) {
               target.parent.createSync(recursive: true);
             }
@@ -216,6 +235,7 @@ class RestoreEngine {
           }
         }
       } catch (attError) {
+        _cleanupStagedNewAttachments(stagedNewAttachmentFiles);
         _restorePreservedAttachments(
             docsDir: docsDir, rollbackDir: attachmentRollbackWorkspace);
         _cleanupDirectory(tempWorkspace);
@@ -240,7 +260,9 @@ class RestoreEngine {
 
       try {
         await db.transaction((txn) async {
-          // Scoped purge of active user's existing records
+          // Scoped purge of active user's existing records and stale pending outbox mutations
+          await txn.delete('sync_outbox',
+              where: 'userId = ?', whereArgs: [activeUserId]);
           await txn
               .delete('tasks', where: 'userId = ?', whereArgs: [activeUserId]);
           await txn
@@ -274,6 +296,7 @@ class RestoreEngine {
         });
       } catch (dbError) {
         // SQLite automatically rolled back its transaction. Now rollback attachments & cursor
+        _cleanupStagedNewAttachments(stagedNewAttachmentFiles);
         _restorePreservedAttachments(
             docsDir: docsDir, rollbackDir: attachmentRollbackWorkspace);
         _cleanupDirectory(tempWorkspace);
@@ -314,6 +337,7 @@ class RestoreEngine {
           safetySnapshotPath: safetySnapshotPath!,
           docsDir: docsDir,
           rollbackDir: attachmentRollbackWorkspace,
+          stagedNewAttachmentFiles: stagedNewAttachmentFiles,
           previousSyncCursor: previousSyncCursor,
         );
 
@@ -335,6 +359,40 @@ class RestoreEngine {
       _cleanupDirectory(tempWorkspace);
       _cleanupDirectory(attachmentRollbackWorkspace);
 
+      final lockedNotes = restoredNotes.where((n) => n.isLocked).toList();
+      final restoreWarnings = <String>[];
+      var unrecoverableLockedCount = 0;
+      if (lockedNotes.isNotEmpty) {
+        final hasKey = await VaultService.instance.hasMasterKey();
+        for (final lockedNote in lockedNotes) {
+          final titleOk =
+              await VaultService.instance.canDecryptText(lockedNote.title);
+          final contentOk =
+              await VaultService.instance.canDecryptText(lockedNote.content);
+          if (!titleOk || !contentOk) {
+            unrecoverableLockedCount++;
+          }
+        }
+        if (unrecoverableLockedCount > 0) {
+          restoreWarnings.add(
+            '$unrecoverableLockedCount of ${lockedNotes.length} restored vault-locked note(s) '
+            'cannot be decrypted without the original Vault master key '
+            '(inline images inside encrypted note bodies could not be restored automatically). '
+            'Non-vault notes were restored.',
+          );
+        } else if (!hasKey) {
+          restoreWarnings.add(
+            '${lockedNotes.length} vault-locked note(s) restored, but no Vault master key was found on this device. '
+            'Encrypted vault content requires the original device\'s Vault key.',
+          );
+        } else {
+          restoreWarnings.add(
+            '${lockedNotes.length} vault-locked note(s) remain encrypted and unlock with this device\'s Vault key. '
+            'Inline images embedded inside encrypted note bodies cannot be verified or packaged during encrypted backup.',
+          );
+        }
+      }
+
       return RestoreResult.success(
         backupId: manifest.backupId,
         restoredAt: DateTime.now().toUtc(),
@@ -345,11 +403,17 @@ class RestoreEngine {
         identityStatus: validationResult.identityStatus,
         validationResult: validationResult,
         safetySnapshotPath: safetySnapshotPath ?? '',
+        lockedNoteCount: lockedNotes.length,
+        unrecoverableLockedNoteCount: unrecoverableLockedCount,
+        warnings: restoreWarnings,
       );
     } catch (e) {
-      if (attachmentRollbackWorkspace != null && customDocumentsDir != null) {
+      if (docsDir != null) {
+        _cleanupStagedNewAttachments(stagedNewAttachmentFiles);
+      }
+      if (attachmentRollbackWorkspace != null && docsDir != null) {
         _restorePreservedAttachments(
-            docsDir: customDocumentsDir,
+            docsDir: docsDir,
             rollbackDir: attachmentRollbackWorkspace);
       }
       _cleanupDirectory(tempWorkspace);
@@ -372,9 +436,11 @@ class RestoreEngine {
     required String safetySnapshotPath,
     required Directory docsDir,
     required Directory rollbackDir,
+    List<File> stagedNewAttachmentFiles = const [],
     required String? previousSyncCursor,
   }) async {
-    // 1. Restore Attachment Files from Rollback Directory
+    // 1. Remove newly staged Stage 2 attachment files and restore prior files
+    _cleanupStagedNewAttachments(stagedNewAttachmentFiles);
     _restorePreservedAttachments(docsDir: docsDir, rollbackDir: rollbackDir);
 
     // 2. Restore SQLite Records from Safety Snapshot Zip File
@@ -438,8 +504,20 @@ class RestoreEngine {
       final prefs = await SharedPreferences.getInstance();
       if (previousSyncCursor != null) {
         await prefs.setString('sync_cursor_$activeUserId', previousSyncCursor);
+      } else {
+        await prefs.remove('sync_cursor_$activeUserId');
       }
     } catch (_) {}
+  }
+
+  static void _cleanupStagedNewAttachments(List<File> newlyStagedFiles) {
+    for (final file in newlyStagedFiles) {
+      try {
+        if (file.existsSync()) {
+          file.deleteSync();
+        }
+      } catch (_) {}
+    }
   }
 
   static void _preserveCurrentAttachments({

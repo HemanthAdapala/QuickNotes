@@ -10,6 +10,8 @@ import '../widgets/app_header_bar.dart';
 import '../widgets/quick_notes_liquid_glass_back_button.dart';
 
 import '../../controllers/backup_restore_controller.dart';
+import '../../models/auto_backup_config.dart';
+import '../../models/auto_backup_frequency.dart';
 import '../../models/session_type.dart';
 import '../../providers/notes_provider.dart';
 import '../../providers/tasks_provider.dart';
@@ -17,6 +19,7 @@ import '../../services/backup/backup_engine.dart';
 import '../../services/backup/google_drive_backup_service.dart';
 import '../../services/backup/restore_engine.dart';
 import '../../services/session_manager.dart';
+import '../widgets/blurred_bottom_sheet.dart';
 import '../widgets/cloud_delete_confirmation_dialog.dart';
 import '../widgets/grouped_list_container.dart';
 import '../widgets/restore_confirmation_dialog.dart';
@@ -54,6 +57,19 @@ class _BackupRestoreScreenState extends State<BackupRestoreScreen> {
         sessionManager: SessionManager(),
       );
     }
+    _controller.loadAutoBackupConfig();
+    _controller.refreshDriveAuthorizationStatus();
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final activeId = SessionManager().activeUserId;
+    if (_controller.autoBackupConfig == null ||
+        _controller.autoBackupConfig?.userId != activeId) {
+      _controller.loadAutoBackupConfig();
+    }
+    _controller.refreshDriveAuthorizationStatus();
   }
 
   @override
@@ -96,6 +112,8 @@ class _BackupRestoreScreenState extends State<BackupRestoreScreen> {
     final trashBg = isDark ? const Color(0x33FF453A) : const Color(0xFFFFE5E5);
     final trashIconColor =
         isDark ? const Color(0xFFFF453A) : const Color(0xFFFF3B30);
+    final chevronColor =
+        isDark ? const Color(0xFF8E8E93) : const Color(0xFF333333);
 
     final sessionManager = SessionManager();
     final isGoogleAuthenticated =
@@ -231,11 +249,19 @@ class _BackupRestoreScreenState extends State<BackupRestoreScreen> {
                                 const SizedBox(height: 16.0),
                               ],
 
-                              // Error & Info Banners
+                              // Error, Warning & Info Banners
                               if (_controller.errorMessage != null) ...[
                                 _buildStatusBanner(
                                   message: _controller.errorMessage!,
                                   isError: true,
+                                ),
+                                const SizedBox(height: 16.0),
+                              ],
+                              if (_controller.warningMessage != null) ...[
+                                _buildStatusBanner(
+                                  message: _controller.warningMessage!,
+                                  isError: false,
+                                  isWarning: true,
                                 ),
                                 const SizedBox(height: 16.0),
                               ],
@@ -255,40 +281,157 @@ class _BackupRestoreScreenState extends State<BackupRestoreScreen> {
                                 border: groupedBorder,
                                 dividerColor: groupedDivider,
                                 children: [
-                                  GroupedTile.navigation(
-                                    iconPath:
-                                        'assets/icons/settings-sliders.svg',
-                                    title: 'Google Drive',
-                                    textColor: primaryTextColor,
-                                    trailing: Container(
-                                      padding: const EdgeInsets.symmetric(
-                                          horizontal: 10, vertical: 4),
-                                      decoration: BoxDecoration(
-                                        color: isGoogleAuthenticated
-                                            ? (isDark
-                                                ? const Color(0x2634C759)
-                                                : const Color(0xFFE8F5E9))
-                                            : (isDark
-                                                ? const Color(0xFF3A3A3C)
-                                                : const Color(0xFFF2F2F7)),
-                                        borderRadius: BorderRadius.circular(20),
-                                      ),
-                                      child: Text(
-                                        isGoogleAuthenticated
-                                            ? 'Connected'
-                                            : 'Not Connected',
-                                        style: GoogleFonts.inter(
-                                          fontSize: 12,
-                                          fontWeight: FontWeight.w600,
-                                          color: isGoogleAuthenticated
-                                              ? const Color(0xFF34C759)
-                                              : const Color(0xFF8E8E93),
+                                  Builder(
+                                    builder: (context) {
+                                      final isDriveConnected =
+                                          isGoogleAuthenticated &&
+                                              _controller.isDriveAuthorized;
+                                      final needsDrivePermission =
+                                          isGoogleAuthenticated &&
+                                              !_controller.isDriveAuthorized;
+
+                                      final badgeBg = isDriveConnected
+                                          ? (isDark
+                                              ? const Color(0x2634C759)
+                                              : const Color(0xFFE8F5E9))
+                                          : needsDrivePermission
+                                              ? (isDark
+                                                  ? const Color(0x26FF9500)
+                                                  : const Color(0xFFFFFBEB))
+                                              : (isDark
+                                                  ? const Color(0xFF3A3A3C)
+                                                  : const Color(0xFFF2F2F7));
+                                      final badgeText = isDriveConnected
+                                          ? 'Connected'
+                                          : needsDrivePermission
+                                              ? 'Permission Required'
+                                              : 'Not Connected';
+                                      final badgeColor = isDriveConnected
+                                          ? const Color(0xFF34C759)
+                                          : needsDrivePermission
+                                              ? (isDark
+                                                  ? const Color(0xFFFF9500)
+                                                  : const Color(0xFFD97706))
+                                              : const Color(0xFF8E8E93);
+
+                                      return GroupedTile.navigation(
+                                        iconPath:
+                                            'assets/icons/settings-sliders.svg',
+                                        title: 'Google Drive',
+                                        textColor: primaryTextColor,
+                                        onTap: needsDrivePermission && !isBusy
+                                            ? () async {
+                                                HapticFeedback.lightImpact();
+                                                await _controller
+                                                    .connectGoogleDrive();
+                                              }
+                                            : null,
+                                        trailing: Container(
+                                          padding: const EdgeInsets.symmetric(
+                                              horizontal: 8, vertical: 4),
+                                          decoration: BoxDecoration(
+                                            color: badgeBg,
+                                            borderRadius:
+                                                BorderRadius.circular(20),
+                                          ),
+                                          child: Text(
+                                            badgeText,
+                                            style: GoogleFonts.inter(
+                                              fontSize: 11,
+                                              fontWeight: FontWeight.w600,
+                                              color: badgeColor,
+                                            ),
+                                          ),
                                         ),
-                                      ),
-                                    ),
+                                      );
+                                    },
                                   ),
                                 ],
                               ),
+
+                              const SizedBox(height: 20.0),
+
+                              // SECTION: Automatic Backup
+                              _buildSectionHeader('AUTOMATIC BACKUP'),
+                              const SizedBox(height: 8.0),
+                              GroupedListContainer(
+                                backgroundColor: groupedCardBg,
+                                border: groupedBorder,
+                                dividerColor: groupedDivider,
+                                children: [
+                                  GroupedTile.toggle(
+                                    iconPath: 'assets/icons/refresh.svg',
+                                    title: 'Automatic Backup',
+                                    textColor: primaryTextColor,
+                                    trailingSwitch: _BackupToggleSwitch(
+                                      value: _controller.isAutoBackupEnabled,
+                                      isDark: isDark,
+                                      onChanged: (val) async {
+                                        HapticFeedback.lightImpact();
+                                        await _controller.setAutoBackupEnabled(val);
+                                      },
+                                    ),
+                                  ),
+                                  if (_controller.isAutoBackupEnabled)
+                                    GroupedTile.navigation(
+                                      iconPath: 'assets/icons/calendar_icon.svg',
+                                      title: 'Frequency',
+                                      textColor: primaryTextColor,
+                                      trailing: Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          Flexible(
+                                            child: Text(
+                                              _controller.autoBackupFrequency.label,
+                                              overflow: TextOverflow.ellipsis,
+                                              style: GoogleFonts.inter(
+                                                fontSize: 14,
+                                                fontWeight: FontWeight.w500,
+                                                color: const Color(0xFF007AFF),
+                                              ),
+                                            ),
+                                          ),
+                                          const SizedBox(width: 6),
+                                          SvgPicture.asset(
+                                            'assets/icons/angle-right.svg',
+                                            width: 14,
+                                            height: 14,
+                                            colorFilter: ColorFilter.mode(
+                                              chevronColor,
+                                              BlendMode.srcIn,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                      onTap: () {
+                                        _showFrequencyPicker(context, isDark);
+                                      },
+                                    ),
+                                ],
+                              ),
+                              if (_controller.isAutoBackupEnabled) ...[
+                                const SizedBox(height: 8.0),
+                                _buildAutoBackupInfoCard(
+                                  isDark: isDark,
+                                  isGoogle: isGoogleAuthenticated,
+                                  primaryTextColor: primaryTextColor,
+                                  secondaryTextColor: secondaryTextColor,
+                                  cardBg: backupInfoCardBg,
+                                ),
+                              ] else ...[
+                                const SizedBox(height: 6.0),
+                                Padding(
+                                  padding: const EdgeInsets.symmetric(horizontal: 4.0),
+                                  child: Text(
+                                    'Automatic backup is turned off. Your notes are only backed up when you manually create a backup.',
+                                    style: GoogleFonts.inter(
+                                      fontSize: 12,
+                                      color: secondaryTextColor,
+                                      height: 1.3,
+                                    ),
+                                  ),
+                                ),
+                              ],
 
                               const SizedBox(height: 20.0),
 
@@ -628,13 +771,29 @@ class _BackupRestoreScreenState extends State<BackupRestoreScreen> {
                                                             20),
                                                   ),
                                                   child: Center(
-                                                    child: Text(
-                                                      'View Cloud Backups',
-                                                      style: GoogleFonts.inter(
-                                                        fontSize: 13,
-                                                        fontWeight:
-                                                            FontWeight.w600,
-                                                        color: primaryTextColor,
+                                                    child: Padding(
+                                                      padding: const EdgeInsets
+                                                          .symmetric(
+                                                          horizontal: 6.0),
+                                                      child: FittedBox(
+                                                        fit: BoxFit.scaleDown,
+                                                        alignment:
+                                                            Alignment.center,
+                                                        child: Text(
+                                                          'View Cloud Backups',
+                                                          maxLines: 1,
+                                                          softWrap: false,
+                                                          overflow: TextOverflow
+                                                              .clip,
+                                                          style:
+                                                              GoogleFonts.inter(
+                                                            fontSize: 13,
+                                                            fontWeight:
+                                                                FontWeight.w600,
+                                                            color:
+                                                                primaryTextColor,
+                                                          ),
+                                                        ),
                                                       ),
                                                     ),
                                                   ),
@@ -665,13 +824,16 @@ class _BackupRestoreScreenState extends State<BackupRestoreScreen> {
                                                             strokeWidth: 2),
                                                   ),
                                                   const SizedBox(width: 10),
-                                                  Text(
-                                                    'Fetching backups from Google Drive...',
-                                                    style: GoogleFonts.inter(
-                                                      fontSize: 12,
-                                                      color: secondaryTextColor,
-                                                      fontWeight:
-                                                          FontWeight.w500,
+                                                  Flexible(
+                                                    child: Text(
+                                                      'Fetching backups from Google Drive...',
+                                                      style: GoogleFonts.inter(
+                                                        fontSize: 12,
+                                                        color:
+                                                            secondaryTextColor,
+                                                        fontWeight:
+                                                            FontWeight.w500,
+                                                      ),
                                                     ),
                                                   ),
                                                 ],
@@ -845,14 +1007,16 @@ class _BackupRestoreScreenState extends State<BackupRestoreScreen> {
                                                 color: Color(0xFFFF9500),
                                                 size: 18),
                                             const SizedBox(width: 6),
-                                            Text(
-                                              'Restoring replaces active data',
-                                              style: GoogleFonts.inter(
-                                                fontSize: 13,
-                                                fontWeight: FontWeight.w600,
-                                                color: isDark
-                                                    ? const Color(0xFFFF9500)
-                                                    : const Color(0xFFD97706),
+                                            Expanded(
+                                              child: Text(
+                                                'Restoring replaces active data',
+                                                style: GoogleFonts.inter(
+                                                  fontSize: 13,
+                                                  fontWeight: FontWeight.w600,
+                                                  color: isDark
+                                                      ? const Color(0xFFFF9500)
+                                                      : const Color(0xFFD97706),
+                                                ),
                                               ),
                                             ),
                                           ],
@@ -1133,16 +1297,31 @@ class _BackupRestoreScreenState extends State<BackupRestoreScreen> {
                                                             20),
                                                   ),
                                                   child: Center(
-                                                    child: Text(
-                                                      'Restore From Drive',
-                                                      style: GoogleFonts.inter(
-                                                        fontSize: 13,
-                                                        fontWeight:
-                                                            FontWeight.w600,
-                                                        color: isBusy
-                                                            ? const Color(
-                                                                0xFF8E8E93)
-                                                            : Colors.white,
+                                                    child: Padding(
+                                                      padding: const EdgeInsets
+                                                          .symmetric(
+                                                          horizontal: 6.0),
+                                                      child: FittedBox(
+                                                        fit: BoxFit.scaleDown,
+                                                        alignment:
+                                                            Alignment.center,
+                                                        child: Text(
+                                                          'Restore From Drive',
+                                                          maxLines: 1,
+                                                          softWrap: false,
+                                                          overflow: TextOverflow
+                                                              .clip,
+                                                          style:
+                                                              GoogleFonts.inter(
+                                                            fontSize: 13,
+                                                            fontWeight:
+                                                                FontWeight.w600,
+                                                            color: isBusy
+                                                                ? const Color(
+                                                                    0xFF8E8E93)
+                                                                : Colors.white,
+                                                          ),
+                                                        ),
                                                       ),
                                                     ),
                                                   ),
@@ -1190,29 +1369,52 @@ class _BackupRestoreScreenState extends State<BackupRestoreScreen> {
     );
   }
 
-  Widget _buildStatusBanner({required String message, required bool isError}) {
+  Widget _buildStatusBanner({
+    required String message,
+    required bool isError,
+    bool isWarning = false,
+  }) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
+    final bgColor = isError
+        ? (isDark ? const Color(0x33FF453A) : const Color(0xFFFFE5E5))
+        : isWarning
+            ? (isDark ? const Color(0x26FF9500) : const Color(0xFFFFFBEB))
+            : (isDark ? const Color(0x2634C759) : const Color(0xFFE8F5E9));
+    final borderColor = isDark
+        ? const Color(0xFF2C2C2E)
+        : (isError
+            ? const Color(0xFFFF8080)
+            : isWarning
+                ? const Color(0xFFFDE68A)
+                : const Color(0xFFA5D6A7));
+    final iconColor = isError
+        ? (isDark ? const Color(0xFFFF453A) : const Color(0xFFFF3B30))
+        : isWarning
+            ? (isDark ? const Color(0xFFFF9500) : const Color(0xFFD97706))
+            : const Color(0xFF34C759);
+    final textColor = isError
+        ? (isDark ? const Color(0xFFFF453A) : const Color(0xFFD32F2F))
+        : isWarning
+            ? (isDark ? const Color(0xFFFF9500) : const Color(0xFF92400E))
+            : (isDark ? const Color(0xFF34C759) : const Color(0xFF2E7D32));
+
     return Container(
       width: double.infinity,
       padding: const EdgeInsets.all(12.0),
       decoration: BoxDecoration(
-        color: isDark
-            ? (isError ? const Color(0x33FF453A) : const Color(0x2634C759))
-            : (isError ? const Color(0xFFFFE5E5) : const Color(0xFFE8F5E9)),
+        color: bgColor,
         borderRadius: BorderRadius.circular(20),
-        border: Border.all(
-          color: isDark
-              ? const Color(0xFF2C2C2E)
-              : (isError ? const Color(0xFFFF8080) : const Color(0xFFA5D6A7)),
-        ),
+        border: Border.all(color: borderColor),
       ),
       child: Row(
         children: [
           Icon(
-            isError ? Icons.error_outline : Icons.check_circle_outline,
-            color: isDark
-                ? (isError ? const Color(0xFFFF453A) : const Color(0xFF34C759))
-                : (isError ? const Color(0xFFFF3B30) : const Color(0xFF34C759)),
+            isError
+                ? Icons.error_outline
+                : (isWarning
+                    ? Icons.warning_amber_rounded
+                    : Icons.check_circle_outline),
+            color: iconColor,
             size: 20,
           ),
           const SizedBox(width: 10),
@@ -1221,13 +1423,7 @@ class _BackupRestoreScreenState extends State<BackupRestoreScreen> {
               message,
               style: GoogleFonts.inter(
                 fontSize: 13,
-                color: isDark
-                    ? (isError
-                        ? const Color(0xFFFF453A)
-                        : const Color(0xFF34C759))
-                    : (isError
-                        ? const Color(0xFFD32F2F)
-                        : const Color(0xFF2E7D32)),
+                color: textColor,
                 fontWeight: FontWeight.w500,
               ),
             ),
@@ -1251,5 +1447,416 @@ class _BackupRestoreScreenState extends State<BackupRestoreScreen> {
   static String _formatDate(DateTime dt) {
     final utc = dt.toUtc();
     return '${utc.year}-${utc.month.toString().padLeft(2, '0')}-${utc.day.toString().padLeft(2, '0')} ${utc.hour.toString().padLeft(2, '0')}:${utc.minute.toString().padLeft(2, '0')} UTC';
+  }
+
+  void _showFrequencyPicker(BuildContext context, bool isDark) {
+    showBlurredBottomSheet(
+      context: context,
+      child: _AutoBackupFrequencySheet(
+        currentFrequency: _controller.autoBackupFrequency,
+        isDark: isDark,
+        onSelect: (newFrequency) async {
+          await _controller.updateAutoBackupFrequency(newFrequency);
+        },
+      ),
+    );
+  }
+
+  Widget _buildAutoBackupInfoCard({
+    required bool isDark,
+    required bool isGoogle,
+    required Color primaryTextColor,
+    required Color secondaryTextColor,
+    required Color cardBg,
+  }) {
+    final config = _controller.autoBackupConfig;
+    if (config == null) return const SizedBox.shrink();
+
+    final status = config.status;
+    final isReauth = status == AutoBackupStatus.reauthRequired;
+    final isFailed = status == AutoBackupStatus.failed;
+    final nextSchedule = _controller.nextScheduledBackupTime;
+
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(12.0),
+      decoration: BoxDecoration(
+        color: cardBg,
+        borderRadius: BorderRadius.circular(20),
+        border: isDark
+            ? Border.all(
+                color: const Color(0xFF2C2C2E),
+                width: 1.0,
+              )
+            : null,
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          if (isReauth) ...[
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(10.0),
+              margin: const EdgeInsets.only(bottom: 10.0),
+              decoration: BoxDecoration(
+                color: isDark
+                    ? const Color(0x33FF9500)
+                    : const Color(0xFFFFFBEB),
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(
+                  color: isDark
+                      ? const Color(0xFFFF9500)
+                      : const Color(0xFFFDE68A),
+                ),
+              ),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Icon(
+                    Icons.warning_amber_rounded,
+                    color: Color(0xFFFF9500),
+                    size: 16,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      'Google account session expired. Please visit Account Settings to reconnect your Google account.',
+                      style: GoogleFonts.inter(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w500,
+                        color: isDark
+                            ? const Color(0xFFFF9500)
+                            : const Color(0xFF92400E),
+                        height: 1.3,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ] else if (isFailed && config.lastFailureReason != null) ...[
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(10.0),
+              margin: const EdgeInsets.only(bottom: 10.0),
+              decoration: BoxDecoration(
+                color: isDark
+                    ? const Color(0x33FF453A)
+                    : const Color(0xFFFFE5E5),
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(
+                  color: isDark
+                      ? const Color(0xFF2C2C2E)
+                      : const Color(0xFFFF8080),
+                ),
+              ),
+              child: Row(
+                children: [
+                  const Icon(
+                    Icons.error_outline,
+                    color: Color(0xFFFF3B30),
+                    size: 16,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      'Last backup failed: ${config.lastFailureReason!}',
+                      style: GoogleFonts.inter(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w500,
+                        color: isDark
+                            ? const Color(0xFFFF453A)
+                            : const Color(0xFFD32F2F),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+          Row(
+            children: [
+              Icon(
+                isGoogle
+                    ? Icons.cloud_outlined
+                    : Icons.phone_android_rounded,
+                size: 15,
+                color: isGoogle
+                    ? const Color(0xFF34C759)
+                    : const Color(0xFF007AFF),
+              ),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  isGoogle
+                      ? 'Destination: Google Drive (Quick Notes/Backups)'
+                      : 'Destination: Device Storage (backups/auto)',
+                  style: GoogleFonts.inter(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                    color: primaryTextColor,
+                  ),
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 4),
+          Text(
+            isGoogle
+                ? 'Retention: Keeps up to 5 automated cloud backups'
+                : 'Retention: Keeps up to 3 automated local backups',
+            style: GoogleFonts.inter(
+              fontSize: 11,
+              fontWeight: FontWeight.w500,
+              color: secondaryTextColor,
+            ),
+          ),
+          const SizedBox(height: 4),
+          Text(
+            config.lastSuccessfulAt != null
+                ? 'Last successful: ${_formatDate(config.lastSuccessfulAt!)}${config.lastSuccessfulBackupFilename != null ? ' (${config.lastSuccessfulBackupFilename})' : ''}'
+                : 'Last successful: Never',
+            style: GoogleFonts.inter(
+              fontSize: 11,
+              color: const Color(0xFF8E8E93),
+            ),
+          ),
+          if (nextSchedule != null) ...[
+            const SizedBox(height: 2),
+            Text(
+              'Next scheduled: ${_formatDate(nextSchedule)}',
+              style: GoogleFonts.inter(
+                fontSize: 11,
+                color: const Color(0xFF8E8E93),
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+class _AutoBackupFrequencySheet extends StatelessWidget {
+  final AutoBackupFrequency currentFrequency;
+  final ValueChanged<AutoBackupFrequency> onSelect;
+  final bool isDark;
+
+  const _AutoBackupFrequencySheet({
+    required this.currentFrequency,
+    required this.onSelect,
+    required this.isDark,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final sheetColor = isDark ? const Color(0xFF2C2C2C) : Colors.white;
+    final primaryTextColor = isDark ? Colors.white : const Color(0xFF333333);
+    final secondaryTextColor =
+        isDark ? const Color(0xFF8E8E93) : const Color(0xFF666666);
+    final dividerColor =
+        isDark ? const Color(0xFF3A3A3C) : const Color(0xFFE5E5EA);
+    final cardBg = isDark ? const Color(0xFF242426) : const Color(0xFFF2F2F7);
+
+    final frequencies = [
+      AutoBackupFrequency.daily,
+      AutoBackupFrequency.weekly,
+      AutoBackupFrequency.monthly,
+    ];
+
+    return Container(
+      width: double.infinity,
+      decoration: BoxDecoration(
+        color: sheetColor,
+        borderRadius: const BorderRadius.vertical(top: Radius.circular(32)),
+      ),
+      padding: EdgeInsets.fromLTRB(
+        24,
+        16,
+        24,
+        32 + MediaQuery.paddingOf(context).bottom,
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Center(
+            child: Container(
+              width: 36,
+              height: 4,
+              decoration: BoxDecoration(
+                color:
+                    isDark ? const Color(0xFF48484A) : const Color(0xFFD1D1D6),
+                borderRadius: BorderRadius.circular(2),
+              ),
+            ),
+          ),
+          const SizedBox(height: 20),
+          Text(
+            'Backup Frequency',
+            style: GoogleFonts.inter(
+              fontSize: 18,
+              fontWeight: FontWeight.w700,
+              color: primaryTextColor,
+              letterSpacing: -0.4,
+            ),
+          ),
+          const SizedBox(height: 6),
+          Text(
+            'Select how often Quick Notes creates an automatic backup.',
+            style: GoogleFonts.inter(
+              fontSize: 13,
+              color: secondaryTextColor,
+              height: 1.3,
+            ),
+          ),
+          const SizedBox(height: 20),
+          Container(
+            decoration: BoxDecoration(
+              color: cardBg,
+              borderRadius: BorderRadius.circular(20),
+              border: isDark
+                  ? Border.all(color: const Color(0xFF2C2C2E), width: 1.0)
+                  : null,
+            ),
+            clipBehavior: Clip.antiAlias,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                for (int i = 0; i < frequencies.length; i++) ...[
+                  _buildFrequencyRow(
+                    context,
+                    frequency: frequencies[i],
+                    isSelected: frequencies[i] == currentFrequency,
+                    primaryTextColor: primaryTextColor,
+                    secondaryTextColor: secondaryTextColor,
+                  ),
+                  if (i < frequencies.length - 1)
+                    Divider(
+                      height: 1,
+                      thickness: 1,
+                      indent: 16,
+                      endIndent: 16,
+                      color: dividerColor,
+                    ),
+                ],
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildFrequencyRow(
+    BuildContext context, {
+    required AutoBackupFrequency frequency,
+    required bool isSelected,
+    required Color primaryTextColor,
+    required Color secondaryTextColor,
+  }) {
+    return TactileButton(
+      useAppleSpring: true,
+      onTap: () {
+        HapticFeedback.lightImpact();
+        Navigator.pop(context);
+        onSelect(frequency);
+      },
+      child: Container(
+        width: double.infinity,
+        padding: const EdgeInsets.symmetric(horizontal: 16.0, vertical: 14.0),
+        color: Colors.transparent,
+        child: Row(
+          children: [
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    frequency.label,
+                    style: GoogleFonts.inter(
+                      fontSize: 15,
+                      fontWeight:
+                          isSelected ? FontWeight.w600 : FontWeight.w500,
+                      color: isSelected
+                          ? const Color(0xFF007AFF)
+                          : primaryTextColor,
+                    ),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    frequency.description,
+                    style: GoogleFonts.inter(
+                      fontSize: 12,
+                      color: secondaryTextColor,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            if (isSelected)
+              const Icon(
+                Icons.check_circle_rounded,
+                color: Color(0xFF007AFF),
+                size: 20,
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _BackupToggleSwitch extends StatelessWidget {
+  final bool value;
+  final ValueChanged<bool> onChanged;
+  final bool isDark;
+
+  const _BackupToggleSwitch({
+    required this.value,
+    required this.onChanged,
+    this.isDark = false,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return GestureDetector(
+      onTap: () => onChanged(!value),
+      behavior: HitTestBehavior.opaque,
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 200),
+        width: 53,
+        height: 28,
+        decoration: ShapeDecoration(
+          color: value
+              ? const Color(0xFF34C759)
+              : (isDark ? const Color(0xFF3A3A3C) : const Color(0xFFE5E5EA)),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(100),
+          ),
+        ),
+        child: Stack(
+          children: [
+            AnimatedPositioned(
+              duration: const Duration(milliseconds: 200),
+              curve: Curves.easeInOut,
+              left: value ? 24 : 2,
+              top: 2,
+              child: Container(
+                width: 27,
+                height: 24,
+                decoration: ShapeDecoration(
+                  color: Colors.white,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(100),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
   }
 }

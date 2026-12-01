@@ -32,8 +32,8 @@ import 'package:quick_notes/services/recovery/recovery_completion_store.dart';
 import 'package:quick_notes/services/session_manager.dart';
 import 'package:quick_notes/services/user_identity_service.dart';
 import 'package:quick_notes/views/screens/first_run_recovery_screen.dart';
-import 'package:quick_notes/views/screens/home_screen.dart';
 import 'package:quick_notes/views/screens/login_screen.dart';
+import 'package:quick_notes/views/screens/profile_screen.dart';
 
 /// Fake Auth Service for Widget Tests
 class MockAuthService implements AuthenticationService {
@@ -51,7 +51,19 @@ class MockAuthService implements AuthenticationService {
   );
 
   @override
-  GoogleSignIn get googleSignIn => GoogleSignIn();
+  GoogleSignIn get googleSignIn => GoogleSignIn.instance;
+
+  @override
+  GoogleSignInAccount? get currentAccount => null;
+
+  @override
+  Future<void> ensureInitialized({
+    String? clientId,
+    String? serverClientId,
+  }) async {}
+
+  @override
+  Future<void> signOut() async {}
 
   @override
   Future<AuthResult> signInWithGoogle() async => authResultToReturn;
@@ -351,6 +363,10 @@ void main() {
     );
   }
 
+  final findSetupProfileScreen = find.byWidgetPredicate(
+    (widget) => widget is ProfileScreen && widget.isSetupFlow,
+  );
+
   group('LoginScreen Recovery Navigation Widget Tests', () {
     testWidgets('11. LoginResult.navigateToRecovery transitions to FirstRunRecoveryScreen', (tester) async {
       final fakeDetector = MockRecoveryDetector(
@@ -396,7 +412,7 @@ void main() {
       expect(find.text('Ready for Recovery'), findsOneWidget);
     });
 
-    testWidgets('13. LoginResult.navigateToHome navigates directly to HomeScreen when no recovery needed', (tester) async {
+  testWidgets('13. LoginResult.navigateToProfile transitions directly to setup ProfileScreen when no recovery needed', (tester) async {
       final fakeDetector = MockRecoveryDetector(
         resultToReturn: const FirstRunRecoveryResult.noRecoveryRequired(),
         storageAdapter: fakeStorage,
@@ -411,7 +427,7 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 500));
 
-      expect(find.byType(HomeScreen), findsOneWidget);
+      expect(findSetupProfileScreen, findsOneWidget);
       expect(find.byType(LoginScreen), findsNothing);
       expect(find.byType(FirstRunRecoveryScreen), findsNothing);
 
@@ -443,7 +459,7 @@ void main() {
       expect(find.byType(FirstRunRecoveryScreen), findsNothing);
     });
 
-    testWidgets('15. Offline login navigates to HomeScreen without calling detector', (tester) async {
+    testWidgets('15. Offline login navigates to setup ProfileScreen without calling detector', (tester) async {
       final fakeDetector = MockRecoveryDetector(
         resultToReturn: eligibleResult,
         storageAdapter: fakeStorage,
@@ -465,11 +481,11 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 500));
 
-      expect(find.byType(HomeScreen), findsOneWidget);
+      expect(findSetupProfileScreen, findsOneWidget);
       expect(fakeDetector.checkEligibilityCalls, equals(0));
     });
 
-    testWidgets('16-19. Stack replacement & fail-safe: Drive error routes to HomeScreen without trapped loop', (tester) async {
+    testWidgets('16-19. Stack replacement & fail-safe: Drive error routes to setup ProfileScreen without trapped loop', (tester) async {
       final fakeDetector = MockRecoveryDetector(
         resultToReturn: const FirstRunRecoveryResult.detectionFailed(
           failureReason: '503 Service Unavailable',
@@ -486,15 +502,15 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 500));
 
-      expect(find.byType(HomeScreen), findsOneWidget);
+      expect(findSetupProfileScreen, findsOneWidget);
       expect(find.byType(LoginScreen), findsNothing);
 
       await tester.pump(const Duration(seconds: 11));
     });
   });
 
-  group('Recovery Flow to HomeScreen Navigation Tests', () {
-    testWidgets('20-22. Restore button tap stays during restore and navigates to HomeScreen on success', (tester) async {
+  group('Recovery Flow to ProfileScreen Navigation Tests', () {
+    testWidgets('20-22. Restore button tap stays during restore and navigates to setup ProfileScreen on success', (tester) async {
       final recoveryController = FirstRunRecoveryController(
         recoveryResult: eligibleResult,
         restoreEngine: fakeRestoreEngine,
@@ -512,9 +528,9 @@ void main() {
 
       // 20. Initial ready state remains on Recovery
       expect(find.byType(FirstRunRecoveryScreen), findsOneWidget);
-      expect(find.byType(HomeScreen), findsNothing);
+      expect(findSetupProfileScreen, findsNothing);
 
-      // 21. Tap Restore Backup -> transition to HomeScreen on completion
+      // 21. Tap Restore Backup -> transition to setup ProfileScreen on completion
       final restoreBtn = find.text('Restore Backup');
       await tester.ensureVisible(restoreBtn);
       await tester.tap(restoreBtn);
@@ -523,8 +539,8 @@ void main() {
       await tester.pump(const Duration(milliseconds: 100));
       await tester.pump(const Duration(milliseconds: 500));
 
-      // 22. Restore success -> replaces route with HomeScreen
-      expect(find.byType(HomeScreen), findsOneWidget);
+      // 22. Restore success -> replaces route with setup ProfileScreen
+      expect(findSetupProfileScreen, findsOneWidget);
       expect(find.byType(FirstRunRecoveryScreen), findsNothing);
       expect(fakeRestoreEngine.restoreCalls, equals(1));
 
@@ -561,7 +577,7 @@ void main() {
 
       // 23. Stays on RecoveryScreen showing error
       expect(find.byType(FirstRunRecoveryScreen), findsOneWidget);
-      expect(find.byType(HomeScreen), findsNothing);
+      expect(findSetupProfileScreen, findsNothing);
       expect(find.text('Try Again'), findsOneWidget);
 
       // 24. Retry
@@ -574,13 +590,13 @@ void main() {
       await tester.pump(const Duration(milliseconds: 100));
       await tester.pump(const Duration(milliseconds: 500));
 
-      expect(find.byType(HomeScreen), findsOneWidget);
+      expect(findSetupProfileScreen, findsOneWidget);
       expect(fakeRestoreEngine.restoreCalls, equals(2));
 
       await tester.pump(const Duration(seconds: 11));
     });
 
-    testWidgets('25. Keep Local Data navigates to HomeScreen without modifying database', (tester) async {
+    testWidgets('25. Keep Local Data navigates to setup ProfileScreen without modifying database', (tester) async {
       final recoveryController = FirstRunRecoveryController(
         recoveryResult: conflictResult,
         restoreEngine: fakeRestoreEngine,
@@ -604,13 +620,13 @@ void main() {
       await tester.pump(const Duration(milliseconds: 100));
       await tester.pump(const Duration(milliseconds: 500));
 
-      expect(find.byType(HomeScreen), findsOneWidget);
+      expect(findSetupProfileScreen, findsOneWidget);
       expect(fakeRestoreEngine.restoreCalls, equals(0));
 
       await tester.pump(const Duration(seconds: 11));
     });
 
-    testWidgets('26. Start Fresh navigates to HomeScreen without deleting data', (tester) async {
+    testWidgets('26. Start Fresh navigates to setup ProfileScreen without deleting data', (tester) async {
       final recoveryController = FirstRunRecoveryController(
         recoveryResult: eligibleResult,
         restoreEngine: fakeRestoreEngine,
@@ -633,7 +649,7 @@ void main() {
       await tester.pump(const Duration(milliseconds: 100));
       await tester.pump(const Duration(milliseconds: 500));
 
-      expect(find.byType(HomeScreen), findsOneWidget);
+      expect(findSetupProfileScreen, findsOneWidget);
       expect(fakeRestoreEngine.restoreCalls, equals(0));
 
       // Settle pending DatabaseService timedQuery timer
@@ -669,7 +685,7 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 300));
 
-      expect(find.byType(HomeScreen), findsOneWidget);
+      expect(findSetupProfileScreen, findsOneWidget);
 
       // Settle pending DatabaseService timedQuery timer
       await tester.pump(const Duration(seconds: 11));
@@ -699,7 +715,7 @@ void main() {
       await tester.pump(const Duration(milliseconds: 100));
       await tester.pump(const Duration(milliseconds: 500));
 
-      expect(find.byType(HomeScreen), findsOneWidget);
+      expect(findSetupProfileScreen, findsOneWidget);
       expect(find.byType(FirstRunRecoveryScreen), findsNothing);
       expect(find.byType(FirstRunRecoveryFlow), findsNothing);
 

@@ -9,6 +9,7 @@ import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+import 'package:quick_notes/controllers/first_run_recovery_controller.dart';
 import 'package:quick_notes/controllers/splash_controller.dart';
 import 'package:quick_notes/models/current_user.dart';
 import 'package:quick_notes/models/session_state.dart';
@@ -27,6 +28,7 @@ import 'package:quick_notes/views/screens/first_run_recovery_screen.dart';
 import 'package:quick_notes/views/screens/home_screen.dart';
 import 'package:quick_notes/views/screens/login_screen.dart';
 import 'package:quick_notes/views/screens/passcode_lock_screen.dart';
+import 'package:quick_notes/views/screens/profile_screen.dart';
 import 'package:quick_notes/views/screens/splash_screen.dart';
 import 'package:quick_notes/views/screens/welcome_screen.dart';
 
@@ -94,6 +96,15 @@ class FakeSessionManager implements SessionManager {
   SessionState sessionStateToReturn = SessionState.authenticated;
   SessionType activeSessionTypeToReturn = SessionType.google;
   String? activeUserIdToReturn = 'usr_test_123';
+  bool hasEstablishedSessionToReturn = false;
+
+  @override
+  bool get hasEstablishedSession => hasEstablishedSessionToReturn;
+
+  @override
+  Future<void> markSessionEstablished({String? userId}) async {
+    hasEstablishedSessionToReturn = true;
+  }
 
   @override
   bool get isInitialized => true;
@@ -605,6 +616,37 @@ void main() {
 
       expect(find.byType(FirstRunRecoveryScreen), findsOneWidget);
       expect(find.byType(SplashScreen), findsNothing);
+    });
+
+    testWidgets('71. Splash recovery flow completion navigates to HomeScreen instead of ProfileScreen setup', (tester) async {
+      final recoveryController = FirstRunRecoveryController(
+        recoveryResult: eligibleResult,
+      );
+
+      await tester.pumpWidget(
+        MultiProvider(
+          providers: [
+            ChangeNotifierProvider(create: (_) => NotesProvider()),
+            ChangeNotifierProvider(create: (_) => TasksProvider()),
+            ChangeNotifierProvider(create: (_) => SettingsProvider()),
+          ],
+          child: MaterialApp(
+            home: FirstRunRecoveryFlow(
+              recoveryResult: eligibleResult,
+              controller: recoveryController,
+              navigateToProfileOnComplete: false,
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+
+      await recoveryController.keepLocalData();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+
+      expect(find.byType(HomeScreen), findsOneWidget);
+      expect(find.byType(ProfileScreen), findsNothing);
     });
   });
 }

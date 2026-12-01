@@ -1,19 +1,56 @@
 import 'dart:convert';
 import 'dart:typed_data';
+import 'package:crypto/crypto.dart' as crypto;
 
-/// BackupIntegrity — SHA-256 calculation and deterministic JSON canonicalization utilities.
+/// BackupIntegrity — Standards-compliant SHA-256 calculation, digest format validation,
+/// and deterministic JSON canonicalization utilities.
 class BackupIntegrity {
   BackupIntegrity._();
 
-  /// Computes a SHA-256 hash formatted as a hex string for given byte array.
+  static final RegExp _sha256HexPattern = RegExp(r'^[0-9a-f]{64}$');
+
+  /// Computes a NIST FIPS 180-4 SHA-256 hash formatted as a lowercase 64-char hex string.
   static String sha256Bytes(List<int> bytes) {
-    final digest = _Sha256().convert(bytes);
+    return crypto.sha256.convert(bytes).toString();
+  }
+
+  /// Computes a NIST FIPS 180-4 SHA-256 hash formatted as a lowercase 64-char hex string for UTF-8 text.
+  static String sha256String(String text) {
+    return sha256Bytes(utf8.encode(text));
+  }
+
+  /// Validates that [digest] is a non-null 64-character lowercase hexadecimal SHA-256 string.
+  static bool isValidSha256Hex(String? digest) {
+    return digest != null && _sha256HexPattern.hasMatch(digest);
+  }
+
+  /// Computes a digest using either standard SHA-256 or the explicit pre-P0-4 legacy digest.
+  ///
+  /// Legacy verification MUST only be enabled when explicitly reading pre-P0-4 archives whose
+  /// manifest predates the `'hashAlgorithm'` field.
+  static String hashBytesForAlgorithm(
+    List<int> bytes, {
+    required bool useLegacyPreP04,
+  }) {
+    return useLegacyPreP04
+        ? legacyPreP04Sha256Bytes(bytes)
+        : sha256Bytes(bytes);
+  }
+
+  /// LEGACY PRE-P0-4 ONLY: Computes the historical QuickNotes digest that used corrupted
+  /// `_k[62..63]` round constants (`0xbef4a394`, `0x47b5481d`).
+  ///
+  /// Retained solely to verify and restore pre-P0-4 `.qnb` archives already written or
+  /// uploaded before P0-4. MUST NEVER be used when creating new backups.
+  static String legacyPreP04Sha256Bytes(List<int> bytes) {
+    final digest = _LegacyPreP04Sha256().convert(bytes);
     return digest.toHex();
   }
 
-  /// Computes a SHA-256 hash formatted as a hex string for a UTF-8 string.
-  static String sha256String(String text) {
-    return sha256Bytes(utf8.encode(text));
+  /// LEGACY PRE-P0-4 ONLY: Computes the historical pre-P0-4 digest for UTF-8 text.
+  /// MUST NEVER be used when creating new backups.
+  static String legacyPreP04Sha256String(String text) {
+    return legacyPreP04Sha256Bytes(utf8.encode(text));
   }
 
   /// Recursively canonicalizes a JSON-compatible object so maps have sorted keys
@@ -40,10 +77,10 @@ class BackupIntegrity {
   }
 }
 
-/// Lightweight, self-contained pure-Dart SHA-256 implementation.
-class _Sha256Digest {
+/// LEGACY PRE-P0-4 ONLY digest container. Do not use for new SHA-256 computation.
+class _LegacyPreP04Sha256Digest {
   final Uint32List _h;
-  _Sha256Digest(this._h);
+  _LegacyPreP04Sha256Digest(this._h);
 
   String toHex() {
     final buffer = StringBuffer();
@@ -54,7 +91,9 @@ class _Sha256Digest {
   }
 }
 
-class _Sha256 {
+/// LEGACY PRE-P0-4 ONLY hasher retaining historical `_k[62..63]` constants so
+/// pre-P0-4 `.qnb` backups can still be verified and restored.
+class _LegacyPreP04Sha256 {
   static const List<int> _k = [
     0x428a2f98,
     0x71374491,
@@ -122,7 +161,7 @@ class _Sha256 {
     0x47b5481d
   ];
 
-  _Sha256Digest convert(List<int> bytes) {
+  _LegacyPreP04Sha256Digest convert(List<int> bytes) {
     var h0 = 0x6a09e667;
     var h1 = 0xbb67ae85;
     var h2 = 0x3c6ef372;
@@ -192,7 +231,8 @@ class _Sha256 {
       h7 = (h7 + h) & 0xFFFFFFFF;
     }
 
-    return _Sha256Digest(Uint32List.fromList([h0, h1, h2, h3, h4, h5, h6, h7]));
+    return _LegacyPreP04Sha256Digest(
+        Uint32List.fromList([h0, h1, h2, h3, h4, h5, h6, h7]));
   }
 
   static int _rotr(int x, int n) {

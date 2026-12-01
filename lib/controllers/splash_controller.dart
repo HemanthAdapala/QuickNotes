@@ -91,11 +91,18 @@ class SplashController {
         final hasProfile = await _userRepository.hasCompletedProfile();
         if (!hasProfile) {
           destination = SplashDestination.profileCompletion;
+        } else if (_sessionManager.hasEstablishedSession) {
+          // Established normal authenticated session: return directly to Home
+          // (or PasscodeLock) without re-running first-run recovery on restart.
+          destination = appLockEnabled
+              ? SplashDestination.passcodeLock
+              : SplashDestination.home;
         } else {
-          // Phase 1.9.7.3C — Check First-Run Recovery eligibility for authenticated Google session
+          // Phase 1.9.7.3C — Check First-Run Recovery eligibility for un-established authenticated Google session
           final detector = _recoveryDetector ??
               FirstRunRecoveryDetector(
-                  storageAdapter: GoogleDriveBackupService());
+                  storageAdapter:
+                      GoogleDriveBackupService(promptUserForScope: false));
           final recResult = await detector.checkEligibility();
           _recoveryResult = recResult;
 

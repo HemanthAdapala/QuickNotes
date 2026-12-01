@@ -9,17 +9,35 @@ import 'package:quick_notes/models/current_user.dart';
 import 'package:quick_notes/models/session_state.dart';
 import 'package:quick_notes/models/session_type.dart';
 import 'package:quick_notes/repositories/user_repository.dart';
+import 'package:quick_notes/services/authentication_service.dart';
+import 'package:quick_notes/services/backup/backup_integrity.dart';
+import 'package:quick_notes/services/backup/google_drive_backup_service.dart';
+import 'package:quick_notes/services/backup/remote_backup_metadata.dart';
+import 'package:quick_notes/services/database_service.dart';
 import 'package:quick_notes/services/recovery/first_run_recovery_detector.dart';
 import 'package:quick_notes/services/recovery/first_run_recovery_state.dart';
 import 'package:quick_notes/services/recovery/local_data_detector.dart';
 import 'package:quick_notes/services/recovery/recovery_completion_store.dart';
 import 'package:quick_notes/services/session_manager.dart';
+import 'package:quick_notes/services/user_identity_service.dart';
+
+import '../services/google_drive_backup_service_test.dart';
+import '../services/recovery/first_run_recovery_detector_test.dart';
 
 /// Fake SessionManager
 class FakeSessionManager implements SessionManager {
   SessionState sessionStateToReturn = SessionState.authenticated;
   SessionType activeSessionTypeToReturn = SessionType.google;
   String? activeUserIdToReturn = 'usr_test_123';
+  bool hasEstablishedSessionToReturn = false;
+
+  @override
+  bool get hasEstablishedSession => hasEstablishedSessionToReturn;
+
+  @override
+  Future<void> markSessionEstablished({String? userId}) async {
+    hasEstablishedSessionToReturn = true;
+  }
 
   @override
   bool get isInitialized => true;
@@ -389,6 +407,280 @@ void main() {
       final controller3 = createController();
       final dest3 = await controller3.initializeAndDetermineDestination(minDisplayDuration: Duration.zero);
       expect(dest3, equals(SplashDestination.home));
+    });
+  });
+
+  group('Stage 2 Post-QA — Established Session vs Genuine Recovery Lifecycle', () {
+    const providerUserId = 'google_sub_lifecycle_test';
+    final providerUserIdHash = BackupIntegrity.sha256String(providerUserId);
+
+    RemoteBackupMetadata buildEligibleBackup() => RemoteBackupMetadata(
+          remoteFileId: 'drive_lifecycle_1',
+          fileName: 'quicknotes_lifecycle.qnb',
+          fileSizeBytes: 1940,
+          backupId: 'bkp_lifecycle_1',
+          providerUserIdHash: providerUserIdHash,
+          createdAt: DateTime.utc(2026, 12, 1, 10, 29),
+          formatVersion: 1,
+          databaseSchemaVersion: 18,
+          appVersion: '1.1.8+10',
+          noteCount: 1,
+          folderCount: 0,
+          taskCount: 0,
+          attachmentCount: 0,
+          sha256Checksum: 'sha256_lifecycle',
+        );
+
+    setUp(() async {
+      await SessionManager().init();
+      await SessionManager().clearSession();
+      await RecoveryCompletionStore().clearStatus(providerUserIdHash);
+    });
+
+    tearDown(() async {
+      await SessionManager().clearSession();
+      await RecoveryCompletionStore().clearStatus(providerUserIdHash);
+    });
+
+    test('Test 1 — Normal authenticated restart routes to Home even when recovery was never manually completed', () async {
+      final sessionManager = SessionManager();
+      await sessionManager.setOnboardingCompleted();
+      final userId = await UserIdentityService().getOrCreateCanonicalUser(
+        provider: 'google',
+        providerUserId: providerUserId,
+        email: 'established@example.com',
+        displayName: 'Established User',
+      );
+      await sessionManager.saveSession(
+        userId: userId,
+        sessionType: SessionType.google,
+      );
+      // User already entered normal app usage / completed setup
+      await sessionManager.markSessionEstablished(userId: userId);
+
+      // RecoveryCompletionStore deliberately remains notCompleted
+      expect(
+        await RecoveryCompletionStore().getStatus(providerUserIdHash),
+        equals(RecoveryCompletionStatus.notCompleted),
+      );
+
+      final detector = FirstRunRecoveryDetector(
+        storageAdapter: FakeBackupStorageAdapter(
+          backupsToReturn: [buildEligibleBackup()],
+        ),
+        localDataDetector: FakeLocalDataDetector(
+          summaryToReturn: const LocalDataSummary(
+            noteCount: 1,
+            folderCount: 0,
+            taskCount: 0,
+          ),
+        ),
+        sessionManager: sessionManager,
+      );
+
+      final splash = SplashController(
+        secureStorage: const FlutterSecureStorage(),
+        sessionManager: sessionManager,
+        userRepository: UserRepository(),
+        databaseService: DatabaseService.instance,
+        recoveryDetector: detector,
+      );
+
+      final dest = await splash.initializeAndDetermineDestination(
+        minDisplayDuration: Duration.zero,
+      );
+      expect(dest, equals(SplashDestination.home));
+      expect(splash.recoveryResult, isNull);
+    });
+
+    test('Test 2 — Genuine recovery state (un-established lifecycle + notCompleted + backup) routes to Recovery', () async {
+      final sessionManager = SessionManager();
+      await sessionManager.setOnboardingCompleted();
+      final userId = await UserIdentityService().getOrCreateCanonicalUser(
+        provider: 'google',
+        providerUserId: providerUserId,
+        email: 'recovering@example.com',
+        displayName: 'Recovering User',
+      );
+      await sessionManager.saveSession(
+        userId: userId,
+        sessionType: SessionType.google,
+      );
+      expect(sessionManager.hasEstablishedSession, isFalse);
+
+      final detector = FirstRunRecoveryDetector(
+        storageAdapter: FakeBackupStorageAdapter(
+          backupsToReturn: [buildEligibleBackup()],
+        ),
+        localDataDetector: FakeLocalDataDetector(
+          summaryToReturn: const LocalDataSummary.empty(),
+        ),
+        sessionManager: sessionManager,
+      );
+
+      final splash = SplashController(
+        secureStorage: const FlutterSecureStorage(),
+        sessionManager: sessionManager,
+        userRepository: UserRepository(),
+        databaseService: DatabaseService.instance,
+        recoveryDetector: detector,
+      );
+
+      final dest = await splash.initializeAndDetermineDestination(
+        minDisplayDuration: Duration.zero,
+      );
+      expect(dest, equals(SplashDestination.recovery));
+      expect(splash.recoveryResult?.isEligible, isTrue);
+    });
+
+    test('Test 3 — Existing RecoveryCompletionStore states (restored/keptLocalData/skipped) continue suppressing recovery', () async {
+      final sessionManager = SessionManager();
+      await sessionManager.setOnboardingCompleted();
+      final userId = await UserIdentityService().getOrCreateCanonicalUser(
+        provider: 'google',
+        providerUserId: providerUserId,
+        email: 'completed@example.com',
+      );
+      await sessionManager.saveSession(
+        userId: userId,
+        sessionType: SessionType.google,
+      );
+
+      for (final status in [
+        RecoveryCompletionStatus.restored,
+        RecoveryCompletionStatus.keptLocalData,
+        RecoveryCompletionStatus.skipped,
+      ]) {
+        await RecoveryCompletionStore().setStatus(providerUserIdHash, status);
+        final storage = FakeBackupStorageAdapter(
+          backupsToReturn: [buildEligibleBackup()],
+        );
+        final detector = FirstRunRecoveryDetector(
+          storageAdapter: storage,
+          localDataDetector: FakeLocalDataDetector(
+            summaryToReturn: const LocalDataSummary.empty(),
+          ),
+          sessionManager: sessionManager,
+        );
+        final splash = SplashController(
+          secureStorage: const FlutterSecureStorage(),
+          sessionManager: sessionManager,
+          userRepository: UserRepository(),
+          databaseService: DatabaseService.instance,
+          recoveryDetector: detector,
+        );
+
+        final dest = await splash.initializeAndDetermineDestination(
+          minDisplayDuration: Duration.zero,
+        );
+        expect(dest, equals(SplashDestination.home));
+        expect(storage.listBackupsCallCount, equals(0));
+      }
+    });
+
+    test('Test 4 — Drive authorization remains independent of login and silent on restart', () async {
+      expect(AuthenticationService.identityScopes, equals(['email', 'profile']));
+
+      final fakeAuthClient = FakeGoogleSignInAuthorizationClient(
+        authorizedToken: null,
+      );
+      final driveService = GoogleDriveBackupService(
+        authorizationClient: fakeAuthClient,
+        sessionManager: SessionManager(),
+        promptUserForScope: false,
+      );
+
+      final sessionManager = SessionManager();
+      await sessionManager.setOnboardingCompleted();
+      final userId = await UserIdentityService().getOrCreateCanonicalUser(
+        provider: 'google',
+        providerUserId: providerUserId,
+        email: 'silent@example.com',
+      );
+      await sessionManager.saveSession(
+        userId: userId,
+        sessionType: SessionType.google,
+      );
+
+      final splash = SplashController(
+        secureStorage: const FlutterSecureStorage(),
+        sessionManager: sessionManager,
+        userRepository: UserRepository(),
+        databaseService: DatabaseService.instance,
+        recoveryDetector: FirstRunRecoveryDetector(
+          storageAdapter: driveService,
+          sessionManager: sessionManager,
+        ),
+      );
+
+      final dest = await splash.initializeAndDetermineDestination(
+        minDisplayDuration: Duration.zero,
+      );
+      expect(dest, equals(SplashDestination.home));
+      expect(fakeAuthClient.authorizeScopesCalled, isFalse,
+          reason: 'Startup check must never trigger interactive Drive consent');
+    });
+
+    test('Test 5 — Reinstall recovery path persists across session lifecycle boundaries accurately', () async {
+      final sessionManager = SessionManager();
+      await sessionManager.setOnboardingCompleted();
+      final userId = await UserIdentityService().getOrCreateCanonicalUser(
+        provider: 'google',
+        providerUserId: providerUserId,
+        email: 'reinstall@example.com',
+      );
+
+      // Fresh sign-in after reinstall -> not yet established
+      await sessionManager.saveSession(
+        userId: userId,
+        sessionType: SessionType.google,
+      );
+      expect(sessionManager.hasEstablishedSession, isFalse);
+
+      final detector = FirstRunRecoveryDetector(
+        storageAdapter: FakeBackupStorageAdapter(
+          backupsToReturn: [buildEligibleBackup()],
+        ),
+        localDataDetector: FakeLocalDataDetector(
+          summaryToReturn: const LocalDataSummary.empty(),
+        ),
+        sessionManager: sessionManager,
+      );
+      final splashBeforeEntry = SplashController(
+        secureStorage: const FlutterSecureStorage(),
+        sessionManager: sessionManager,
+        userRepository: UserRepository(),
+        databaseService: DatabaseService.instance,
+        recoveryDetector: detector,
+      );
+      expect(
+        await splashBeforeEntry.initializeAndDetermineDestination(
+          minDisplayDuration: Duration.zero,
+        ),
+        equals(SplashDestination.recovery),
+      );
+
+      // User enters Home / completes setup -> established persisted session
+      await sessionManager.markSessionEstablished(userId: userId);
+      expect(sessionManager.hasEstablishedSession, isTrue);
+
+      final splashAfterEntry = SplashController(
+        secureStorage: const FlutterSecureStorage(),
+        sessionManager: sessionManager,
+        userRepository: UserRepository(),
+        databaseService: DatabaseService.instance,
+        recoveryDetector: detector,
+      );
+      expect(
+        await splashAfterEntry.initializeAndDetermineDestination(
+          minDisplayDuration: Duration.zero,
+        ),
+        equals(SplashDestination.home),
+      );
+
+      // Signing out clears established flag so a subsequent login re-evaluates recovery
+      await sessionManager.clearSession();
+      expect(sessionManager.hasEstablishedSession, isFalse);
     });
   });
 }

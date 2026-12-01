@@ -5,15 +5,13 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:uuid/uuid.dart';
 
-import '../../models/folder.dart';
-import '../../models/note.dart';
-import '../../models/task_item.dart';
 import '../../repositories/folders_repository.dart';
 import '../../repositories/notes_repository.dart';
 import '../../repositories/tasks_repository.dart';
-import '../../repositories/user_identity_repository.dart';
 import '../database_service.dart';
 import '../session_manager.dart';
+import '../storage_service.dart';
+import 'attachment_uri_resolver.dart';
 import 'backup_format.dart';
 import 'backup_integrity.dart';
 import 'backup_manifest.dart';
@@ -22,24 +20,34 @@ import 'backup_serializer.dart';
 import 'backup_validator.dart';
 import 'zip_encoder.dart';
 
+/// Execution mode for backup creation.
+enum BackupMode {
+  /// Interactive user backup: strictly fails fast if any referenced local attachment is missing.
+  manual,
+
+  /// Unattended background backup: skips missing attachment binaries, records a warning,
+  /// and preserves original URI references so validation and other data remain intact.
+  automatic,
+}
+
 /// BackupEngine — Orchestrator for local .qnb backup creation and packaging.
 ///
 /// Workflow:
 /// 1. Resolves active user session identity.
-/// 2. Reads active user folders, notes, and tasks via repositories.
+/// 2. Reads active user folders, notes, and tasks via an atomic DatabaseBackupSnapshot.
 /// 3. Normalizes rich text content & collects local image attachments.
-/// 4. Fails cleanly if any referenced local attachment is missing.
-/// 5. Computes cryptographic SHA-256 digests and constructs BackupManifest.
-/// 6. Encodes container via pure-Dart ZipEncoder.
-/// 7. Writes to temporary file `.qnb.tmp`.
-/// 8. Executes independent post-creation BackupValidator check.
-/// 9. Atomically renames temporary file to final `.qnb` backup file.
+/// 4. Evaluates attachment policy (fails fast for manual, skips and warns for automatic).
+/// 5. Executes uncompressed sizing and filesystem disk-space preflight checks.
+/// 6. Computes cryptographic SHA-256 digests and constructs BackupManifest.
+/// 7. Encodes container via pure-Dart ZipEncoder.
+/// 8. Writes to temporary file `.qnb.tmp`.
+/// 9. Executes independent post-creation BackupValidator check.
+/// 10. Atomically renames temporary file to final `.qnb` backup file.
 class BackupEngine {
-  final FoldersRepository _foldersRepo;
-  final NotesRepository _notesRepo;
-  final TasksRepository _tasksRepo;
   final SessionManager _sessionManager;
   final DatabaseService _dbService;
+  final Future<int?> Function(Directory dir)? _diskSpaceChecker;
+  final int _maxUncompressedSizeLimit;
 
   BackupEngine({
     FoldersRepository? foldersRepo,
@@ -47,22 +55,50 @@ class BackupEngine {
     TasksRepository? tasksRepo,
     SessionManager? sessionManager,
     DatabaseService? dbService,
-  })  : _foldersRepo = foldersRepo ?? SqliteFoldersRepository(),
-        _notesRepo = notesRepo ?? SqliteNotesRepository(),
-        _tasksRepo = tasksRepo ?? SqliteTasksRepository(),
-        _sessionManager = sessionManager ?? SessionManager(),
-        _dbService = dbService ?? DatabaseService.instance;
+    Future<int?> Function(Directory dir)? diskSpaceChecker,
+    int? maxUncompressedSizeLimit,
+  })  : _sessionManager = sessionManager ?? SessionManager(),
+        _dbService = dbService ?? DatabaseService.instance,
+        _diskSpaceChecker = diskSpaceChecker,
+        _maxUncompressedSizeLimit = maxUncompressedSizeLimit ??
+            BackupValidator.maxTotalUncompressedSize;
+
+  /// Default filesystem space checker using `df` on supported POSIX systems.
+  static Future<int?> _defaultDiskSpaceChecker(Directory dir) async {
+    try {
+      if (Platform.isLinux || Platform.isAndroid || Platform.isMacOS) {
+        final result = await Process.run('df', ['-k', dir.path]);
+        if (result.exitCode == 0) {
+          final lines = (result.stdout as String).trim().split('\n');
+          if (lines.length >= 2) {
+            final tokens = lines[1].trim().split(RegExp(r'\s+'));
+            if (tokens.length >= 4) {
+              final availKb = int.tryParse(tokens[3]);
+              if (availKb != null) {
+                return availKb * 1024;
+              }
+            }
+          }
+        }
+      }
+    } catch (_) {}
+    return null;
+  }
 
   /// Creates a complete, portable .qnb local backup file for the currently active user.
   Future<BackupResult> createBackup({
     Directory? customBackupDir,
     Directory? customDocumentsDir,
+    BackupMode mode = BackupMode.manual,
   }) async {
     final activeUserId = _sessionManager.activeUserId;
     if (activeUserId == null || activeUserId.isEmpty) {
       return BackupResult.failure(
           error: 'No active canonical user session exists for backup');
     }
+
+    File? tempFile;
+    final missingAttachments = <String>[];
 
     try {
       // ── 1. Resolve Identity Metadata ─────────────────────────────────────
@@ -98,93 +134,204 @@ class BackupEngine {
         userEmail ??= profileMaps.first['email'] as String?;
       }
 
-      // ── 2. Collect Entities (Filtered by activeUserId) ───────────────────
-      final activeFolders = await _foldersRepo.getFolders();
-      final trashFolders = await _foldersRepo.getTrashFolders();
-      final allFolders = <Folder>[...activeFolders, ...trashFolders];
-
-      final activeNotes = await _notesRepo.getNotes();
-      final trashNotes = await _notesRepo.getTrashNotes();
-      final allNotes = <Note>[...activeNotes, ...trashNotes];
-
-      final activeTasks = await _tasksRepo.getTasks();
-      final trashTasks = await _tasksRepo.getTrashTasks();
-      final allTasks = <TaskItem>[...activeTasks, ...trashTasks];
+      // ── 2. Collect Entities via Atomic Database Snapshot ──────────────────
+      final snapshot = await _dbService.getBackupSnapshot(activeUserId);
+      final allFolders = snapshot.allFolders;
+      final allNotes = snapshot.allNotes;
+      final allTasks = snapshot.allTasks;
 
       // ── 3. Collect Local Attachment Files ───────────────────────────────
+      final lockedNoteCount = allNotes.where((n) => n.isLocked).length;
       final docsDir =
           customDocumentsDir ?? await getApplicationDocumentsDirectory();
       final attachmentEntries = <String, List<int>>{};
-      final missingAttachments = <String>[];
+      final entryKeyByLowerPath = <String, String>{};
+      final uriOverridesByNoteId = <String, Map<String, String>>{};
+      final pendingAttachments = <_PendingAttachmentRef>[];
+      final reservedLowerBasenames = <String>{};
 
-      for (final note in allNotes) {
-        final referencedFilenames = <String>{};
+      void collectAttachmentRef(String noteId, String rawUri) {
+        final trimmed = rawUri.trim();
+        if (trimmed.isEmpty) return;
 
-        // Parse inline markdown image URIs
-        final reg = RegExp(r'!\[(.*?)\]\((.*?)\)');
-        for (final match in reg.allMatches(note.content)) {
-          final uri = match.group(2) ?? '';
-          if (uri.isNotEmpty) {
-            final norm = BackupSerializer.normalizeAttachmentUri(uri);
-            if (norm.startsWith(BackupFormat.attachmentSchemePrefix)) {
-              referencedFilenames.add(
-                  norm.substring(BackupFormat.attachmentSchemePrefix.length));
-            }
+        final norm = BackupSerializer.normalizeAttachmentUri(
+          trimmed,
+          docsDirPath: docsDir.path,
+        );
+        if (!norm.startsWith(BackupFormat.attachmentSchemePrefix)) return;
+
+        final baseFilename =
+            norm.substring(BackupFormat.attachmentSchemePrefix.length);
+        if (baseFilename.isEmpty) return;
+
+        final explicitLocalPath = _resolveLocalSourcePath(trimmed);
+        final candidatePaths = <String>[
+          if (explicitLocalPath != null &&
+              explicitLocalPath.isNotEmpty &&
+              p.isAbsolute(explicitLocalPath) &&
+              File(explicitLocalPath).existsSync())
+            explicitLocalPath,
+          ...AttachmentUriResolver.candidatePathsForAttachment(
+            docsDir.path,
+            baseFilename,
+            includeDecodedCandidates: false,
+          ),
+          ...AttachmentUriResolver.candidatePathsForAttachment(
+            docsDir.path,
+            baseFilename,
+            includeDecodedCandidates: true,
+          ),
+          if (explicitLocalPath != null && explicitLocalPath.isNotEmpty)
+            explicitLocalPath,
+        ];
+
+        File? foundFile;
+        for (final candidate in candidatePaths) {
+          final file = File(candidate);
+          if (file.existsSync()) {
+            foundFile = file;
+            break;
           }
         }
 
-        // Parse note.attachments metadata maps
+        if (foundFile != null) {
+          reservedLowerBasenames.add(baseFilename.toLowerCase());
+        }
+
+        pendingAttachments.add(_PendingAttachmentRef(
+          noteId: noteId,
+          rawUri: trimmed,
+          baseFilename: baseFilename,
+          foundFile: foundFile,
+        ));
+      }
+
+      for (final note in allNotes) {
+        for (final img in AttachmentUriResolver.findMarkdownImages(note.content)) {
+          collectAttachmentRef(note.id, img.destination);
+        }
+
         for (final attMap in note.attachments) {
           final pathStr =
               attMap['path'] as String? ?? attMap['url'] as String? ?? '';
           if (pathStr.isNotEmpty) {
-            final norm = BackupSerializer.normalizeAttachmentUri(pathStr);
-            if (norm.startsWith(BackupFormat.attachmentSchemePrefix)) {
-              referencedFilenames.add(
-                  norm.substring(BackupFormat.attachmentSchemePrefix.length));
-            }
+            collectAttachmentRef(note.id, pathStr);
           }
-        }
-
-        for (final filename in referencedFilenames) {
-          final archivePath = '${BackupFormat.attachmentsDirectory}/$filename';
-          if (attachmentEntries.containsKey(archivePath)) continue;
-
-          // Search local filesystem in documents directory and images subfolder
-          final candidatePaths = [
-            p.join(docsDir.path, filename),
-            p.join(docsDir.path, 'images', filename),
-            p.join(docsDir.path, 'attachments', filename),
-          ];
-
-          File? foundFile;
-          for (final candidate in candidatePaths) {
-            final file = File(candidate);
-            if (file.existsSync()) {
-              foundFile = file;
-              break;
-            }
-          }
-
-          if (foundFile != null) {
-            attachmentEntries[archivePath] = foundFile.readAsBytesSync();
-          } else {
-            missingAttachments.add(filename);
+          final urlStr = attMap['url'] as String? ?? '';
+          if (urlStr.isNotEmpty && urlStr != pathStr) {
+            collectAttachmentRef(note.id, urlStr);
           }
         }
       }
 
-      // Missing Attachment Policy: Fail cleanly if any attachment is missing
+      final disambiguatedNameBySourcePath = <String, String>{};
+      for (final item in pendingAttachments) {
+        final foundFile = item.foundFile;
+        if (foundFile == null) {
+          if (!missingAttachments.contains(item.baseFilename)) {
+            missingAttachments.add(item.baseFilename);
+          }
+          continue;
+        }
+
+        final sourcePath = p.normalize(foundFile.path);
+        final alreadyAssigned = disambiguatedNameBySourcePath[sourcePath];
+        if (alreadyAssigned != null) {
+          if (alreadyAssigned != item.baseFilename) {
+            uriOverridesByNoteId.putIfAbsent(
+              item.noteId,
+              () => <String, String>{},
+            )[item.rawUri] =
+                '${BackupFormat.attachmentSchemePrefix}$alreadyAssigned';
+          }
+          continue;
+        }
+
+        final bytes = foundFile.readAsBytesSync();
+        var archiveFilename = item.baseFilename;
+        var archivePath =
+            '${BackupFormat.attachmentsDirectory}/$archiveFilename';
+        final lowerArchivePath = archivePath.toLowerCase();
+        final existingKey = entryKeyByLowerPath[lowerArchivePath];
+        final existingBytes =
+            existingKey == null ? null : attachmentEntries[existingKey];
+
+        if (existingBytes == null) {
+          attachmentEntries[archivePath] = bytes;
+          entryKeyByLowerPath[lowerArchivePath] = archivePath;
+          disambiguatedNameBySourcePath[sourcePath] = archiveFilename;
+        } else if (_bytesEqual(existingBytes, bytes)) {
+          final existingFilename = existingKey!
+              .substring(BackupFormat.attachmentsDirectory.length + 1);
+          disambiguatedNameBySourcePath[sourcePath] = existingFilename;
+          if (existingFilename != item.baseFilename) {
+            uriOverridesByNoteId.putIfAbsent(
+              item.noteId,
+              () => <String, String>{},
+            )[item.rawUri] =
+                '${BackupFormat.attachmentSchemePrefix}$existingFilename';
+          }
+        } else {
+          final dir = p.posix.dirname(item.baseFilename);
+          final dirPrefix = dir == '.' ? '' : '$dir/';
+          final stem = p.posix.basenameWithoutExtension(item.baseFilename);
+          final ext = p.posix.extension(item.baseFilename);
+          var suffix = 2;
+          while (true) {
+            final candidate = '$dirPrefix${stem}_$suffix$ext';
+            final candidateArchivePath =
+                '${BackupFormat.attachmentsDirectory}/$candidate';
+            final candidateLowerPath = candidateArchivePath.toLowerCase();
+            if (!entryKeyByLowerPath.containsKey(candidateLowerPath) &&
+                !reservedLowerBasenames.contains(candidate.toLowerCase())) {
+              archiveFilename = candidate;
+              archivePath = candidateArchivePath;
+              reservedLowerBasenames.add(candidate.toLowerCase());
+              entryKeyByLowerPath[candidateLowerPath] = candidateArchivePath;
+              break;
+            }
+            suffix++;
+          }
+
+          attachmentEntries[archivePath] = bytes;
+          disambiguatedNameBySourcePath[sourcePath] = archiveFilename;
+          uriOverridesByNoteId.putIfAbsent(
+            item.noteId,
+            () => <String, String>{},
+          )[item.rawUri] =
+              '${BackupFormat.attachmentSchemePrefix}$archiveFilename';
+        }
+      }
+
+      // ── Attachment Policy Evaluation ──────────────────────────────────
       if (missingAttachments.isNotEmpty) {
-        return BackupResult.failure(
-          error:
-              'Backup failed due to missing local attachment asset(s): ${missingAttachments.join(", ")}',
-        );
+        if (mode == BackupMode.manual) {
+          // Manual mode: Strict fail-fast behavior
+          return BackupResult.failure(
+            error:
+                'Backup failed due to missing local attachment asset(s): ${missingAttachments.join(", ")}',
+            skippedAttachments: missingAttachments,
+          );
+        }
+        // BackupMode.automatic:
+        // Continues execution. Option A preserves the original reference representation
+        // so that no dangling attachment:// reference is emitted, keeping BackupValidator satisfied.
       }
 
       // ── 4. Serialize Entities & Compute SHA-256 Checksums ───────────────
+      final skippedSet =
+          mode == BackupMode.automatic && missingAttachments.isNotEmpty
+              ? missingAttachments.toSet()
+              : null;
+
       final foldersJson = BackupSerializer.serializeFolders(allFolders);
-      final notesJson = BackupSerializer.serializeNotes(allNotes);
+      final notesJson = BackupSerializer.serializeNotes(
+        allNotes,
+        skippedFilenames: skippedSet,
+        docsDirPath: docsDir.path,
+        uriOverridesByNoteId:
+            uriOverridesByNoteId.isEmpty ? null : uriOverridesByNoteId,
+      );
       final tasksJson = BackupSerializer.serializeTasks(allTasks);
 
       final foldersBytes = utf8.encode(foldersJson);
@@ -235,6 +382,7 @@ class BackupEngine {
         createdAt: manifestObj.createdAt,
         databaseSchemaVersion: manifestObj.databaseSchemaVersion,
         appVersion: manifestObj.appVersion,
+        hashAlgorithm: manifestObj.hashAlgorithm,
         identity: manifestObj.identity,
         contents: manifestObj.contents,
         checksums: checksumsMap,
@@ -242,7 +390,57 @@ class BackupEngine {
 
       final manifestBytes = utf8.encode(finalManifest.toJsonString());
 
-      // ── 5. Encode ZIP Container ──────────────────────────────────────────
+      // ── 5. Sizing & Disk-Space Preflight ──────────────────────────────────
+      var totalAttachmentsSize = 0;
+      for (final bytes in attachmentEntries.values) {
+        totalAttachmentsSize += bytes.length;
+      }
+      final totalUncompressedSize = manifestBytes.length +
+          foldersBytes.length +
+          notesBytes.length +
+          tasksBytes.length +
+          totalAttachmentsSize;
+
+      // 1. Check against BackupValidator hard limits before expensive ZIP allocation
+      if (totalUncompressedSize > _maxUncompressedSizeLimit) {
+        return BackupResult.failure(
+          error:
+              'Backup payload uncompressed size ($totalUncompressedSize bytes) exceeds '
+              'maximum allowed limit ($_maxUncompressedSizeLimit bytes).',
+          skippedAttachments: missingAttachments,
+        );
+      }
+
+      final totalEntriesCount = 4 + attachmentEntries.length;
+      if (totalEntriesCount > BackupValidator.maxEntryCount) {
+        return BackupResult.failure(
+          error:
+              'Backup payload entry count ($totalEntriesCount entries) exceeds '
+              'maximum allowed limit (${BackupValidator.maxEntryCount} entries).',
+          skippedAttachments: missingAttachments,
+        );
+      }
+
+      final backupDir =
+          customBackupDir ?? Directory(p.join(docsDir.path, 'backups'));
+      if (!backupDir.existsSync()) {
+        backupDir.createSync(recursive: true);
+      }
+
+      // 2. Check available filesystem space before allocating ZIP buffer & writing temp file
+      final spaceChecker = _diskSpaceChecker ?? _defaultDiskSpaceChecker;
+      final availableDiskSpace = await spaceChecker(backupDir);
+      if (availableDiskSpace != null &&
+          availableDiskSpace < totalUncompressedSize) {
+        return BackupResult.failure(
+          error:
+              'Insufficient disk space for backup: required at least $totalUncompressedSize bytes, '
+              'but only $availableDiskSpace bytes available.',
+          skippedAttachments: missingAttachments,
+        );
+      }
+
+      // ── 6. Encode ZIP Container ──────────────────────────────────────────
       final zipEntries = <ZipInputEntry>[
         ZipInputEntry(
             name: BackupFormat.manifestFileName, bytes: manifestBytes),
@@ -259,23 +457,19 @@ class BackupEngine {
 
       final zipBytes = ZipEncoder.encode(zipEntries);
 
-      // ── 6. Write Temporary File ──────────────────────────────────────────
-      final backupDir =
-          customBackupDir ?? Directory(p.join(docsDir.path, 'backups'));
-      if (!backupDir.existsSync()) {
-        backupDir.createSync(recursive: true);
-      }
-
+      // ── 7. Write Temporary File ──────────────────────────────────────────
       final timestampStr = DateFormat('yyyyMMdd_HHmmss').format(nowUtc);
-      final filename =
-          'quick_notes_backup_$timestampStr${BackupFormat.fileExtension}';
+      final filename = _resolveUniqueBackupFilename(
+        backupDir,
+        'quick_notes_backup_$timestampStr',
+      );
       final tempFilePath = p.join(backupDir.path, '$filename.tmp');
       final finalFilePath = p.join(backupDir.path, filename);
 
-      final tempFile = File(tempFilePath);
+      tempFile = File(tempFilePath);
       tempFile.writeAsBytesSync(zipBytes, flush: true);
 
-      // ── 7. Post-Creation Independent Validation ──────────────────────────
+      // ── 8. Post-Creation Independent Validation ──────────────────────────
       final inputMap = <String, List<int>>{
         BackupFormat.manifestFileName: manifestBytes,
         BackupFormat.foldersDataFileName: foldersBytes,
@@ -288,6 +482,8 @@ class BackupEngine {
       final validationResult = await BackupValidator.validate(
         archiveInput: archiveInput,
         expectedProviderUserIdHash: providerUserIdHash,
+        toleratedMissingAttachments:
+            mode == BackupMode.automatic ? missingAttachments.toSet() : null,
       );
 
       if (!validationResult.isValid) {
@@ -295,12 +491,22 @@ class BackupEngine {
         return BackupResult.failure(
           error: 'Post-creation validation check failed',
           validationResult: validationResult,
+          skippedAttachments: missingAttachments,
         );
       }
 
-      // ── 8. Atomic Placement ──────────────────────────────────────────────
+      // ── 9. Atomic Placement ──────────────────────────────────────────────
       tempFile.renameSync(finalFilePath);
       final finalFile = File(finalFilePath);
+      final backupWarnings = <String>[
+        if (lockedNoteCount > 0)
+          '$lockedNoteCount vault-locked note(s) remain encrypted with this device\'s Vault key. '
+              'The Vault key is never included in backups, so encrypted vault content cannot be decrypted after reinstall or key loss, '
+              'and inline images inside encrypted note bodies cannot be inspected or included as attachments.',
+        if (mode == BackupMode.automatic && missingAttachments.isNotEmpty)
+          '${missingAttachments.length} missing local attachment asset(s) could not be packaged in automatic backup: '
+              '${missingAttachments.join(", ")}.',
+      ];
 
       return BackupResult.success(
         filePath: finalFilePath,
@@ -312,9 +518,82 @@ class BackupEngine {
         taskCount: allTasks.length,
         attachmentCount: attachmentEntries.length,
         validationResult: validationResult,
+        skippedAttachments: missingAttachments,
+        lockedNoteCount: lockedNoteCount,
+        warnings: backupWarnings,
       );
     } catch (e) {
-      return BackupResult.failure(error: 'BackupEngine error: ${e.toString()}');
+      if (tempFile != null && tempFile.existsSync()) {
+        try {
+          tempFile.deleteSync();
+        } catch (_) {}
+      }
+      return BackupResult.failure(
+        error: 'BackupEngine error: ${e.toString()}',
+        skippedAttachments: missingAttachments,
+      );
     }
   }
+
+  /// Resolves a local file URI or raw filesystem path (e.g. legacy Android cache path)
+  /// without touching remote, asset, or `attachment://` references.
+  static String? _resolveLocalSourcePath(String rawUri) {
+    final trimmed = rawUri.trim();
+    if (trimmed.isEmpty) return null;
+    if (trimmed.startsWith(BackupFormat.attachmentSchemePrefix)) return null;
+
+    final lower = trimmed.toLowerCase();
+    if (lower.startsWith('http://') ||
+        lower.startsWith('https://') ||
+        lower.startsWith('data:') ||
+        lower.startsWith('assets/') ||
+        lower.startsWith('blob:')) {
+      return null;
+    }
+
+    return StorageService.normalizeLocalFilePath(trimmed);
+  }
+
+  static String _resolveUniqueBackupFilename(
+    Directory backupDir,
+    String baseStem,
+  ) {
+    final defaultName = '$baseStem${BackupFormat.fileExtension}';
+    if (!File(p.join(backupDir.path, defaultName)).existsSync() &&
+        !File(p.join(backupDir.path, '$defaultName.tmp')).existsSync()) {
+      return defaultName;
+    }
+
+    var sequence = 2;
+    while (true) {
+      final candidate = '${baseStem}_$sequence${BackupFormat.fileExtension}';
+      if (!File(p.join(backupDir.path, candidate)).existsSync() &&
+          !File(p.join(backupDir.path, '$candidate.tmp')).existsSync()) {
+        return candidate;
+      }
+      sequence++;
+    }
+  }
+
+  static bool _bytesEqual(List<int> a, List<int> b) {
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (a[i] != b[i]) return false;
+    }
+    return true;
+  }
+}
+
+class _PendingAttachmentRef {
+  final String noteId;
+  final String rawUri;
+  final String baseFilename;
+  final File? foundFile;
+
+  const _PendingAttachmentRef({
+    required this.noteId,
+    required this.rawUri,
+    required this.baseFilename,
+    required this.foundFile,
+  });
 }

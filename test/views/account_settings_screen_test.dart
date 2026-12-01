@@ -30,7 +30,19 @@ class FakeAuthService implements AuthenticationService {
   FakeAuthService({required this.resultToReturn});
 
   @override
-  GoogleSignIn get googleSignIn => GoogleSignIn();
+  GoogleSignIn get googleSignIn => GoogleSignIn.instance;
+
+  @override
+  GoogleSignInAccount? get currentAccount => null;
+
+  @override
+  Future<void> ensureInitialized({
+    String? clientId,
+    String? serverClientId,
+  }) async {}
+
+  @override
+  Future<void> signOut() async {}
 
   @override
   Future<AuthResult> signInWithGoogle() async {

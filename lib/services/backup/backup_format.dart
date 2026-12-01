@@ -8,8 +8,12 @@ class BackupFormat {
   /// Current SQLite database schema version supported by this application.
   static const int databaseSchemaVersion = 18;
 
-  /// Application release version string.
-  static const String defaultAppVersion = '1.1.0+2';
+  /// Application release version string (aligned with pubspec.yaml `version`).
+  static const String defaultAppVersion = '1.1.8+10';
+
+  /// Cryptographic hash algorithm recorded in newly created backup manifests.
+  /// Pre-P0-4 manifests omit this field (`null`) and use legacy verification.
+  static const String standardHashAlgorithm = 'sha256';
 
   /// Standard file extension for Quick Notes backup archives.
   static const String fileExtension = '.qnb';

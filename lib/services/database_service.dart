@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'package:path/path.dart';
-import 'package:sqflite/sqflite.dart';
 import 'package:path_provider/path_provider.dart';
 import 'dart:io' show Platform;
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
@@ -1195,15 +1194,16 @@ class DatabaseService {
     }).toList();
   }
 
-  /// Generates a collision-free 32-bit positive integer notification ID.
+  /// Generates a collision-free 32-bit positive integer notification ID strictly in [1 .. 700000000]
+  /// to reserve disjoint upper partitions for custom-interval forward horizon alarms.
   Future<int> generateUniqueNotificationId() async {
     final rng = DateTime.now().microsecondsSinceEpoch;
-    int candidate = (rng.abs() % 1073741823) + 1;
+    int candidate = (rng.abs() % 700000000) + 1;
 
     if (kIsWeb) {
       final existingIds = _webTasks.map((t) => t.notificationId).toSet();
       while (existingIds.contains(candidate)) {
-        candidate = (candidate + 1) % 1073741823 + 1;
+        candidate = (candidate % 700000000) + 1;
       }
       return candidate;
     }
@@ -1221,9 +1221,121 @@ class DatabaseService {
       if (result.isEmpty) {
         exists = false;
       } else {
-        candidate = (candidate + 1) % 1073741823 + 1;
+        candidate = (candidate % 700000000) + 1;
       }
     }
     return candidate;
   }
+
+  /// Captures an atomic snapshot of backup-relevant entities (folders, notes, tasks)
+  /// for [userId] within a single SQLite transaction boundary.
+  ///
+  /// Guarantees that folders, notes, and tasks are all observed at the exact same
+  /// logical point in time, preventing torn reads or partial captures from concurrent
+  /// foreground write operations.
+  Future<DatabaseBackupSnapshot> getBackupSnapshot(String userId) async {
+    final trimmedId = userId.trim();
+    if (trimmedId.isEmpty) {
+      throw ArgumentError('userId must not be empty');
+    }
+
+    if (kIsWeb) {
+      final userFolders =
+          _webFolders.where((f) => f.userId == trimmedId).toList();
+      userFolders.sort((a, b) => a.name.compareTo(b.name));
+
+      final userNotes = _webNotes.where((n) => n.userId == trimmedId).toList();
+      userNotes.sort((a, b) {
+        if (a.isPinned && !b.isPinned) return -1;
+        if (!a.isPinned && b.isPinned) return 1;
+        return b.updatedAt.compareTo(a.updatedAt);
+      });
+
+      final userTasks = _webTasks.where((t) => t.userId == trimmedId).toList();
+      userTasks.sort((a, b) => b.dueDate.compareTo(a.dueDate));
+
+      return DatabaseBackupSnapshot(
+        folders: userFolders,
+        notes: userNotes,
+        tasks: userTasks,
+      );
+    }
+
+    return await timedQuery('getBackupSnapshot', () async {
+      final db = await database;
+      return await db.transaction((txn) async {
+        final foldersData = await txn.query(
+          'folders',
+          where: 'userId = ?',
+          whereArgs: [trimmedId],
+          orderBy: 'name ASC',
+        );
+
+        final notesData = await txn.query(
+          'notes',
+          where: 'userId = ?',
+          whereArgs: [trimmedId],
+          orderBy: 'isPinned DESC, updatedAt DESC',
+        );
+
+        final tasksData = await txn.query(
+          'tasks',
+          where: 'userId = ?',
+          whereArgs: [trimmedId],
+          orderBy: 'dueDate DESC',
+        );
+
+        final folders = foldersData.map((map) => Folder.fromMap(map)).toList();
+        final notes = notesData.map((map) => Note.fromMap(map)).toList();
+        final tasks = tasksData.map((map) => TaskItem.fromMap(map)).toList();
+
+        return DatabaseBackupSnapshot(
+          folders: folders,
+          notes: notes,
+          tasks: tasks,
+        );
+      });
+    });
+  }
+}
+
+/// Immutable point-in-time snapshot of user data for backup creation,
+/// captured atomically within a single SQLite transaction boundary.
+class DatabaseBackupSnapshot {
+  final List<Folder> folders;
+  final List<Note> notes;
+  final List<TaskItem> tasks;
+
+  const DatabaseBackupSnapshot({
+    required this.folders,
+    required this.notes,
+    required this.tasks,
+  });
+
+  /// Active (non-deleted) folders.
+  List<Folder> get activeFolders => folders.where((f) => !f.isDeleted).toList();
+
+  /// Soft-deleted folders in trash.
+  List<Folder> get trashFolders => folders.where((f) => f.isDeleted).toList();
+
+  /// Complete list of folders maintaining the active-first ordering established by BackupEngine.
+  List<Folder> get allFolders => [...activeFolders, ...trashFolders];
+
+  /// Active (non-deleted) notes.
+  List<Note> get activeNotes => notes.where((n) => !n.isDeleted).toList();
+
+  /// Soft-deleted notes in trash.
+  List<Note> get trashNotes => notes.where((n) => n.isDeleted).toList();
+
+  /// Complete list of notes maintaining the active-first ordering established by BackupEngine.
+  List<Note> get allNotes => [...activeNotes, ...trashNotes];
+
+  /// Active (non-deleted) tasks.
+  List<TaskItem> get activeTasks => tasks.where((t) => !t.isDeleted).toList();
+
+  /// Soft-deleted tasks in trash.
+  List<TaskItem> get trashTasks => tasks.where((t) => t.isDeleted).toList();
+
+  /// Complete list of tasks maintaining the active-first ordering established by BackupEngine.
+  List<TaskItem> get allTasks => [...activeTasks, ...trashTasks];
 }

@@ -1,5 +1,5 @@
-import 'dart:io';
 import 'package:flutter/material.dart';
+import 'attachment_image_provider.dart';
 
 class FullscreenImageViewer extends StatefulWidget {
   final String imagePath;
@@ -56,24 +56,6 @@ class _FullscreenImageViewerState extends State<FullscreenImageViewer>
 
   @override
   Widget build(BuildContext context) {
-    final isFile = !widget.imagePath.startsWith('http://') &&
-        !widget.imagePath.startsWith('https://');
-    ImageProvider imageProvider;
-    if (isFile) {
-      String cleanPath = widget.imagePath;
-      if (cleanPath.startsWith('file://')) {
-        cleanPath = cleanPath.substring(7);
-      }
-      if (cleanPath.startsWith('/') &&
-          cleanPath.length > 2 &&
-          cleanPath[2] == ':') {
-        cleanPath = cleanPath.substring(1);
-      }
-      imageProvider = FileImage(File(cleanPath));
-    } else {
-      imageProvider = NetworkImage(widget.imagePath);
-    }
-
     // Calculate background opacity based on drag offset
     final double dragRatio = (_dragOffset.dy.abs() / 300.0).clamp(0.0, 1.0);
     final double bgOpacity = 1.0 - dragRatio;
@@ -94,21 +76,31 @@ class _FullscreenImageViewerState extends State<FullscreenImageViewer>
                   child: InteractiveViewer(
                     minScale: 1.0,
                     maxScale: 4.0,
-                    child: Image(
-                      image: imageProvider,
-                      fit: BoxFit.contain,
-                      errorBuilder: (context, error, stackTrace) {
-                        return const Column(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: [
-                            Icon(Icons.broken_image_outlined,
-                                size: 60, color: Colors.white60),
-                            SizedBox(height: 12),
-                            Text("Error loading image",
-                                style: TextStyle(color: Colors.white70)),
-                          ],
-                        );
-                      },
+                    child: AttachmentUriImageBuilder(
+                      imagePath: widget.imagePath,
+                      loadingBuilder: (_) => const SizedBox(
+                        width: 48,
+                        height: 48,
+                        child: Center(
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        ),
+                      ),
+                      builder: (context, imageProvider) => Image(
+                        image: imageProvider,
+                        fit: BoxFit.contain,
+                        errorBuilder: (context, error, stackTrace) {
+                          return const Column(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: [
+                              Icon(Icons.broken_image_outlined,
+                                  size: 60, color: Colors.white60),
+                              SizedBox(height: 12),
+                              Text("Error loading image",
+                                  style: TextStyle(color: Colors.white70)),
+                            ],
+                          );
+                        },
+                      ),
                     ),
                   ),
                 ),

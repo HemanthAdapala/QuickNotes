@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:typed_data';
 
 /// ZipArchiveEntry — Represents a single file entry inside a ZIP/QNB container.
@@ -35,6 +36,7 @@ class ZipDecoder {
       final sig = byteData.getUint32(offset, Endian.little);
       if (sig == 0x04034b50) {
         // Local File Header
+        final flags = byteData.getUint16(offset + 6, Endian.little);
         final compMethod = byteData.getUint16(offset + 8, Endian.little);
         final compSize = byteData.getUint32(offset + 18, Endian.little);
         final uncompSize = byteData.getUint32(offset + 22, Endian.little);
@@ -50,7 +52,7 @@ class ZipDecoder {
         }
 
         final nameBytes = bytes.sublist(nameOffset, nameOffset + nameLen);
-        final name = String.fromCharCodes(nameBytes);
+        final name = _decodeEntryName(nameBytes, flags);
         final rawData = bytes.sublist(dataOffset, dataOffset + compSize);
 
         entries.add(ZipArchiveEntry(
@@ -72,5 +74,28 @@ class ZipDecoder {
     }
 
     return entries;
+  }
+
+  static String _decodeEntryName(List<int> nameBytes, int flags) {
+    // ZIP Bit 11 (0x0800): UTF-8 filename and comment encoding.
+    if ((flags & 0x0800) != 0) {
+      try {
+        return utf8.decode(nameBytes, allowMalformed: false);
+      } catch (_) {
+        return utf8.decode(nameBytes, allowMalformed: true);
+      }
+    }
+
+    // Legacy archives (flags == 0) may still store valid UTF-8 (standard tools)
+    // or raw Latin-1 code units written by older ZipEncoder versions.
+    final isAscii = nameBytes.every((b) => b < 0x80);
+    if (isAscii) {
+      return String.fromCharCodes(nameBytes);
+    }
+    try {
+      return utf8.decode(nameBytes, allowMalformed: false);
+    } catch (_) {
+      return String.fromCharCodes(nameBytes);
+    }
   }
 }

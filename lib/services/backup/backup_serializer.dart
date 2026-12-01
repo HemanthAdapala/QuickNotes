@@ -1,3 +1,4 @@
+import 'dart:io';
 import 'package:path/path.dart' as p;
 import '../../models/note.dart';
 import '../../models/folder.dart';
@@ -7,6 +8,7 @@ import '../../models/repeat_rule.dart';
 import '../../models/recurrence_rule.dart';
 import '../../models/reminder_mode.dart';
 import '../../models/user_profile.dart';
+import 'attachment_uri_resolver.dart';
 import 'backup_format.dart';
 import 'backup_integrity.dart';
 
@@ -22,10 +24,68 @@ class BackupSerializer {
   // ── Attachment Normalization ──────────────────────────────────────────────
 
   /// Normalizes an absolute device path or URI into a portable `attachment://filename` reference.
-  static String normalizeAttachmentUri(String input) {
+  ///
+  /// In Option A (automatic backup with missing attachment binary):
+  /// - If [skippedFilenames] contains this attachment's filename, the original URI/reference is preserved
+  ///   verbatim so user content is not modified. Pre-existing `attachment://` references remain `attachment://`,
+  ///   and local device URIs remain local device URIs.
+  static String normalizeAttachmentUri(
+    String input, {
+    Set<String>? skippedFilenames,
+    String? docsDirPath,
+    Map<String, String>? uriOverrides,
+  }) {
     final trimmed = input.trim();
     if (trimmed.isEmpty) return input;
-    if (trimmed.startsWith(BackupFormat.attachmentSchemePrefix)) {
+
+    if (uriOverrides != null) {
+      final override = uriOverrides[trimmed] ?? uriOverrides[input];
+      if (override != null) return override;
+    }
+
+    if (trimmed.toLowerCase().startsWith(BackupFormat.attachmentSchemePrefix)) {
+      final parsed = AttachmentUriResolver.parse(trimmed);
+      final rawFilename = parsed.filename;
+      final decodedFilename = AttachmentUriResolver.extractCleanFilename(trimmed);
+      var effectiveFilename = rawFilename.isNotEmpty ? rawFilename : decodedFilename;
+
+      if (docsDirPath != null &&
+          decodedFilename.isNotEmpty &&
+          decodedFilename != rawFilename) {
+        final rawExistsOnDisk = AttachmentUriResolver.candidatePathsForAttachment(
+          docsDirPath,
+          rawFilename,
+          includeDecodedCandidates: false,
+        ).any((path) => File(path).existsSync());
+
+        if (!rawExistsOnDisk) {
+          final decodedExistsOnDisk =
+              AttachmentUriResolver.candidatePathsForAttachment(
+            docsDirPath,
+            decodedFilename,
+            includeDecodedCandidates: false,
+          ).any((path) => File(path).existsSync());
+          if (decodedExistsOnDisk) {
+            effectiveFilename = decodedFilename;
+          }
+        }
+      }
+
+      // Option A: Preserve missing attachment:// references verbatim.
+      if (skippedFilenames != null &&
+          ((effectiveFilename.isNotEmpty &&
+                  skippedFilenames.contains(effectiveFilename)) ||
+              (decodedFilename.isNotEmpty &&
+                  skippedFilenames.contains(decodedFilename)))) {
+        return input;
+      }
+
+      if (effectiveFilename.isNotEmpty &&
+          (parsed.query != null ||
+              parsed.fragment != null ||
+              effectiveFilename != rawFilename)) {
+        return '${BackupFormat.attachmentSchemePrefix}$effectiveFilename';
+      }
       return input;
     }
 
@@ -34,40 +94,114 @@ class BackupSerializer {
         lower.startsWith('https://') ||
         lower.startsWith('data:') ||
         lower.startsWith('assets/') ||
+        lower.startsWith('asset://') ||
         lower.startsWith('blob:')) {
       return input;
     }
 
-    var cleanPath = trimmed;
-    if (cleanPath.startsWith('file://')) {
-      cleanPath = Uri.parse(cleanPath).path;
+    final extracted = _extractLocalPathPreservingCharacters(trimmed);
+    var filename = _extractPlatformBasename(extracted.path);
+    if (filename.isEmpty || filename == '.') return input;
+
+    if (docsDirPath != null && !extracted.decodedOnce) {
+      final decodedName = AttachmentUriResolver.decodeUriPathIfValid(filename);
+      if (decodedName != filename) {
+        final exactExists = File(extracted.path).existsSync() ||
+            AttachmentUriResolver.candidatePathsForAttachment(
+              docsDirPath,
+              filename,
+              includeDecodedCandidates: false,
+            ).any((path) => File(path).existsSync());
+        if (!exactExists) {
+          final decodedExistsInDocs =
+              AttachmentUriResolver.candidatePathsForAttachment(
+            docsDirPath,
+            decodedName,
+            includeDecodedCandidates: false,
+          ).any((path) => File(path).existsSync());
+          if (decodedExistsInDocs) {
+            filename = decodedName;
+          }
+        }
+      }
     }
 
-    final filename = p.basename(cleanPath);
-    if (filename.isEmpty || filename == '.') return input;
+    // Option A: If binary was missing and skipped, preserve the original input representation.
+    if (skippedFilenames != null && skippedFilenames.contains(filename)) {
+      return input;
+    }
+
     return '${BackupFormat.attachmentSchemePrefix}$filename';
+  }
+
+  static ({String path, bool decodedOnce})
+      _extractLocalPathPreservingCharacters(String trimmed) {
+    if (trimmed.toLowerCase().startsWith('file://')) {
+      final directPath = _stripFilePrefixOnly(trimmed);
+      if (directPath.isNotEmpty && File(directPath).existsSync()) {
+        return (path: directPath, decodedOnce: false);
+      }
+      final parsedClean = AttachmentUriResolver.parse(trimmed).cleanUri;
+      final cleanStripped = _stripFilePrefixOnly(parsedClean);
+      if (cleanStripped.isNotEmpty && File(cleanStripped).existsSync()) {
+        return (path: cleanStripped, decodedOnce: false);
+      }
+      final decodedClean =
+          AttachmentUriResolver.decodeUriPathIfValid(cleanStripped);
+      return (
+        path: decodedClean.isNotEmpty ? decodedClean : cleanStripped,
+        decodedOnce: decodedClean != cleanStripped,
+      );
+    }
+
+    if (File(trimmed).existsSync()) {
+      return (path: trimmed, decodedOnce: false);
+    }
+    return (
+      path: AttachmentUriResolver.parse(trimmed).cleanUri,
+      decodedOnce: false,
+    );
+  }
+
+  static String _stripFilePrefixOnly(String raw) {
+    if (!raw.toLowerCase().startsWith('file://')) return raw;
+    final stripped = raw.substring(7);
+    if (stripped.startsWith('/') &&
+        stripped.length > 2 &&
+        stripped[2] == ':') {
+      return stripped.substring(1);
+    }
+    return stripped;
+  }
+
+  static String _extractPlatformBasename(String path) {
+    final normalized = path.replaceAll('\\', '/');
+    return p.posix.basename(normalized);
   }
 
   /// Normalizes inline markdown image URIs inside Note text content.
   /// Converts `![caption](file:///path/to/img.png)` to `![caption](attachment://img.png)`.
-  static String normalizeContentMarkdown(String content) {
+  static String normalizeContentMarkdown(
+    String content, {
+    Set<String>? skippedFilenames,
+    String? docsDirPath,
+    Map<String, String>? uriOverrides,
+  }) {
     if (content.isEmpty) return content;
-    final imageReg = RegExp(r'!\[(.*?)\]\((.*?)\)');
-    return content.replaceAllMapped(imageReg, (match) {
-      final caption = match.group(1) ?? '';
-      final uri = match.group(2) ?? '';
-      final normalizedUri = normalizeAttachmentUri(uri);
-      return '![$caption]($normalizedUri)';
+    return AttachmentUriResolver.replaceMarkdownImages(content, (match) {
+      final normalizedUri = normalizeAttachmentUri(
+        match.destination,
+        skippedFilenames: skippedFilenames,
+        docsDirPath: docsDirPath,
+        uriOverrides: uriOverrides,
+      );
+      return '![${match.alt}]($normalizedUri)';
     });
   }
 
   /// Denormalizes a portable `attachment://filename` reference back to a local device URI.
   static String denormalizeAttachmentUri(String input, String targetDir) {
-    if (!input.startsWith(BackupFormat.attachmentSchemePrefix)) return input;
-    final filename =
-        input.substring(BackupFormat.attachmentSchemePrefix.length);
-    final fullPath = p.join(targetDir, filename);
-    return Uri.file(fullPath).toString();
+    return AttachmentUriResolver.denormalizeAttachmentUri(input, targetDir);
   }
 
   // ── Folder Serialization ──────────────────────────────────────────────────
@@ -123,16 +257,36 @@ class BackupSerializer {
 
   // ── Note Serialization ────────────────────────────────────────────────────
 
-  static Map<String, dynamic> serializeNote(Note note) {
-    final normalizedContent = normalizeContentMarkdown(note.content);
+  static Map<String, dynamic> serializeNote(
+    Note note, {
+    Set<String>? skippedFilenames,
+    String? docsDirPath,
+    Map<String, String>? uriOverrides,
+  }) {
+    final normalizedContent = normalizeContentMarkdown(
+      note.content,
+      skippedFilenames: skippedFilenames,
+      docsDirPath: docsDirPath,
+      uriOverrides: uriOverrides,
+    );
 
     final normalizedAttachments = note.attachments.map((att) {
       final copy = Map<String, dynamic>.from(att);
       if (copy.containsKey('path') && copy['path'] != null) {
-        copy['path'] = normalizeAttachmentUri(copy['path'].toString());
+        copy['path'] = normalizeAttachmentUri(
+          copy['path'].toString(),
+          skippedFilenames: skippedFilenames,
+          docsDirPath: docsDirPath,
+          uriOverrides: uriOverrides,
+        );
       }
       if (copy.containsKey('url') && copy['url'] != null) {
-        copy['url'] = normalizeAttachmentUri(copy['url'].toString());
+        copy['url'] = normalizeAttachmentUri(
+          copy['url'].toString(),
+          skippedFilenames: skippedFilenames,
+          docsDirPath: docsDirPath,
+          uriOverrides: uriOverrides,
+        );
       }
       return copy;
     }).toList();
@@ -174,9 +328,21 @@ class BackupSerializer {
     return BackupIntegrity.canonicalizeJson(map);
   }
 
-  static String serializeNotes(List<Note> notes) {
+  static String serializeNotes(
+    List<Note> notes, {
+    Set<String>? skippedFilenames,
+    String? docsDirPath,
+    Map<String, Map<String, String>>? uriOverridesByNoteId,
+  }) {
     final sorted = List<Note>.from(notes)..sort((a, b) => a.id.compareTo(b.id));
-    final list = sorted.map((n) => serializeNote(n)).toList();
+    final list = sorted
+        .map((n) => serializeNote(
+              n,
+              skippedFilenames: skippedFilenames,
+              docsDirPath: docsDirPath,
+              uriOverrides: uriOverridesByNoteId?[n.id],
+            ))
+        .toList();
     return BackupIntegrity.encodeDeterministicJson(list);
   }
 

@@ -6,6 +6,8 @@ import 'package:quick_notes/services/database_service.dart';
 import 'package:quick_notes/services/database_exceptions.dart';
 import 'package:quick_notes/models/database_integrity_result.dart';
 import 'package:quick_notes/models/note.dart';
+import 'package:quick_notes/models/folder.dart';
+import 'package:quick_notes/models/task_item.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -184,6 +186,264 @@ void main() {
       expect(stopwatch.elapsedMilliseconds, lessThan(500));
       final fetched = await dbService.queryById(fastId);
       expect(fetched, isNotNull);
+    });
+  });
+
+  group('DatabaseService — Atomic Backup Snapshot Tests (Phase 2 Step 1)', () {
+    final dbService = DatabaseService.instance;
+
+    test('1. Rejects empty or whitespace userId with ArgumentError', () async {
+      expect(() => dbService.getBackupSnapshot(''), throwsA(isA<ArgumentError>()));
+      expect(() => dbService.getBackupSnapshot('   '), throwsA(isA<ArgumentError>()));
+    });
+
+    test('2. Atomically reads folders, notes, and tasks with strict user isolation', () async {
+      final userA = 'user_snapshot_a_${uuid.v4()}';
+      final userB = 'user_snapshot_b_${uuid.v4()}';
+
+      final folderA = Folder(
+        id: 'f_a_${uuid.v4()}',
+        userId: userA,
+        name: 'Alpha Folder',
+        createdAt: DateTime.now(),
+      );
+      final noteA = Note(
+        id: 'n_a_${uuid.v4()}',
+        userId: userA,
+        title: 'Alpha Note',
+        content: 'Alpha Content',
+        tags: const [],
+        attachments: const [],
+        colorValue: 0,
+        createdAt: DateTime.now(),
+        updatedAt: DateTime.now(),
+      );
+      final taskA = TaskItem(
+        id: 't_a_${uuid.v4()}',
+        userId: userA,
+        title: 'Alpha Task',
+        dueDate: DateTime.now().add(const Duration(days: 1)),
+        priority: 'High',
+      );
+
+      final folderB = Folder(
+        id: 'f_b_${uuid.v4()}',
+        userId: userB,
+        name: 'Beta Folder',
+        createdAt: DateTime.now(),
+      );
+      final noteB = Note(
+        id: 'n_b_${uuid.v4()}',
+        userId: userB,
+        title: 'Beta Note',
+        content: 'Beta Content',
+        tags: const [],
+        attachments: const [],
+        colorValue: 0,
+        createdAt: DateTime.now(),
+        updatedAt: DateTime.now(),
+      );
+      final taskB = TaskItem(
+        id: 't_b_${uuid.v4()}',
+        userId: userB,
+        title: 'Beta Task',
+        dueDate: DateTime.now().add(const Duration(days: 2)),
+        priority: 'Low',
+      );
+
+      final db = await dbService.database;
+      await db.insert('folders', folderA.toMap());
+      await db.insert('notes', noteA.toMap());
+      await db.insert('tasks', taskA.toMap());
+
+      await db.insert('folders', folderB.toMap());
+      await db.insert('notes', noteB.toMap());
+      await db.insert('tasks', taskB.toMap());
+
+      final snapshotA = await dbService.getBackupSnapshot(userA);
+
+      expect(snapshotA.folders.length, equals(1));
+      expect(snapshotA.folders.first.id, equals(folderA.id));
+      expect(snapshotA.folders.first.userId, equals(userA));
+
+      expect(snapshotA.notes.length, equals(1));
+      expect(snapshotA.notes.first.id, equals(noteA.id));
+      expect(snapshotA.notes.first.userId, equals(userA));
+
+      expect(snapshotA.tasks.length, equals(1));
+      expect(snapshotA.tasks.first.id, equals(taskA.id));
+      expect(snapshotA.tasks.first.userId, equals(userA));
+    });
+
+    test('3. Preserves active vs trash classification and concatenation ordering', () async {
+      final user = 'user_trash_${uuid.v4()}';
+
+      final activeFolder = Folder(
+        id: 'f_act_${uuid.v4()}',
+        userId: user,
+        name: 'Active Folder',
+        isDeleted: false,
+        createdAt: DateTime.now(),
+      );
+      final trashFolder = Folder(
+        id: 'f_trsh_${uuid.v4()}',
+        userId: user,
+        name: 'Trash Folder',
+        isDeleted: true,
+        deletedAt: DateTime.now(),
+        createdAt: DateTime.now(),
+      );
+
+      final activeNote = Note(
+        id: 'n_act_${uuid.v4()}',
+        userId: user,
+        title: 'Active Note',
+        content: 'Content',
+        tags: const [],
+        attachments: const [],
+        colorValue: 0,
+        isDeleted: false,
+        createdAt: DateTime.now(),
+        updatedAt: DateTime.now(),
+      );
+      final trashNote = Note(
+        id: 'n_trsh_${uuid.v4()}',
+        userId: user,
+        title: 'Trash Note',
+        content: 'Content',
+        tags: const [],
+        attachments: const [],
+        colorValue: 0,
+        isDeleted: true,
+        deletedAt: DateTime.now(),
+        createdAt: DateTime.now(),
+        updatedAt: DateTime.now(),
+      );
+
+      final activeTask = TaskItem(
+        id: 't_act_${uuid.v4()}',
+        userId: user,
+        title: 'Active Task',
+        dueDate: DateTime.now(),
+        priority: 'Medium',
+        isDeleted: false,
+      );
+      final trashTask = TaskItem(
+        id: 't_trsh_${uuid.v4()}',
+        userId: user,
+        title: 'Trash Task',
+        dueDate: DateTime.now(),
+        priority: 'Medium',
+        isDeleted: true,
+        deletedAt: DateTime.now(),
+      );
+
+      final db = await dbService.database;
+      await db.insert('folders', activeFolder.toMap());
+      await db.insert('folders', trashFolder.toMap());
+      await db.insert('notes', activeNote.toMap());
+      await db.insert('notes', trashNote.toMap());
+      await db.insert('tasks', activeTask.toMap());
+      await db.insert('tasks', trashTask.toMap());
+
+      final snapshot = await dbService.getBackupSnapshot(user);
+
+      // Verify folder classification
+      expect(snapshot.activeFolders.map((f) => f.id), contains(activeFolder.id));
+      expect(snapshot.activeFolders.map((f) => f.id), isNot(contains(trashFolder.id)));
+      expect(snapshot.trashFolders.map((f) => f.id), contains(trashFolder.id));
+      expect(snapshot.trashFolders.map((f) => f.id), isNot(contains(activeFolder.id)));
+      expect(snapshot.allFolders.length, equals(2));
+      expect(snapshot.allFolders.first.id, equals(activeFolder.id));
+      expect(snapshot.allFolders.last.id, equals(trashFolder.id));
+
+      // Verify note classification
+      expect(snapshot.activeNotes.map((n) => n.id), contains(activeNote.id));
+      expect(snapshot.activeNotes.map((n) => n.id), isNot(contains(trashNote.id)));
+      expect(snapshot.trashNotes.map((n) => n.id), contains(trashNote.id));
+      expect(snapshot.trashNotes.map((n) => n.id), isNot(contains(activeNote.id)));
+      expect(snapshot.allNotes.length, equals(2));
+      expect(snapshot.allNotes.first.id, equals(activeNote.id));
+      expect(snapshot.allNotes.last.id, equals(trashNote.id));
+
+      // Verify task classification
+      expect(snapshot.activeTasks.map((t) => t.id), contains(activeTask.id));
+      expect(snapshot.activeTasks.map((t) => t.id), isNot(contains(trashTask.id)));
+      expect(snapshot.trashTasks.map((t) => t.id), contains(trashTask.id));
+      expect(snapshot.trashTasks.map((t) => t.id), isNot(contains(activeTask.id)));
+      expect(snapshot.allTasks.length, equals(2));
+      expect(snapshot.allTasks.first.id, equals(activeTask.id));
+      expect(snapshot.allTasks.last.id, equals(trashTask.id));
+    });
+
+    test('4. Preserves query ordering: folders (name ASC), notes (pinned DESC, updated DESC), tasks (dueDate DESC)', () async {
+      final user = 'user_order_${uuid.v4()}';
+      final now = DateTime.now();
+
+      final folderZ = Folder(id: 'f_z_${uuid.v4()}', userId: user, name: 'Zebra', createdAt: now);
+      final folderA = Folder(id: 'f_a_${uuid.v4()}', userId: user, name: 'Apple', createdAt: now);
+
+      final unpinnedNote = Note(
+        id: 'n_unpinned_${uuid.v4()}',
+        userId: user,
+        title: 'Recent Unpinned',
+        content: '',
+        tags: const [],
+        attachments: const [],
+        colorValue: 0,
+        isPinned: false,
+        createdAt: now,
+        updatedAt: now.add(const Duration(minutes: 10)),
+      );
+      final pinnedOldNote = Note(
+        id: 'n_pinned_${uuid.v4()}',
+        userId: user,
+        title: 'Old Pinned',
+        content: '',
+        tags: const [],
+        attachments: const [],
+        colorValue: 0,
+        isPinned: true,
+        createdAt: now,
+        updatedAt: now,
+      );
+
+      final taskLater = TaskItem(
+        id: 't_later_${uuid.v4()}',
+        userId: user,
+        title: 'Later Task',
+        dueDate: now.add(const Duration(days: 5)),
+        priority: 'High',
+      );
+      final taskEarlier = TaskItem(
+        id: 't_earlier_${uuid.v4()}',
+        userId: user,
+        title: 'Earlier Task',
+        dueDate: now.add(const Duration(days: 1)),
+        priority: 'High',
+      );
+
+      final db = await dbService.database;
+      await db.insert('folders', folderZ.toMap());
+      await db.insert('folders', folderA.toMap());
+      await db.insert('notes', unpinnedNote.toMap());
+      await db.insert('notes', pinnedOldNote.toMap());
+      await db.insert('tasks', taskEarlier.toMap());
+      await db.insert('tasks', taskLater.toMap());
+
+      final snapshot = await dbService.getBackupSnapshot(user);
+
+      // Folders ordered by name ASC: Apple, then Zebra
+      expect(snapshot.folders[0].name, equals('Apple'));
+      expect(snapshot.folders[1].name, equals('Zebra'));
+
+      // Notes ordered by isPinned DESC, updatedAt DESC: Pinned note first
+      expect(snapshot.notes[0].id, equals(pinnedOldNote.id));
+      expect(snapshot.notes[1].id, equals(unpinnedNote.id));
+
+      // Tasks ordered by dueDate DESC: Later task first
+      expect(snapshot.tasks[0].id, equals(taskLater.id));
+      expect(snapshot.tasks[1].id, equals(taskEarlier.id));
     });
   });
 }

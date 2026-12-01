@@ -73,6 +73,17 @@ void main() {
     );
   }
 
+  Future<void> pumpAndAwaitProfileLoad(
+    WidgetTester tester,
+    Widget child,
+  ) async {
+    await tester.pumpWidget(buildTestWidget(child));
+    await tester.runAsync(() async {
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+    });
+    await tester.pumpAndSettle();
+  }
+
   group('Phase 1.9.8.3A — Account & Profile Screen Widget Tests', () {
     testWidgets('T-1 & T-2. Account -> Profile opens successfully and renders header', (tester) async {
       final sessionManager = SessionManager();
@@ -104,6 +115,10 @@ void main() {
       expect(find.text('Profile'), findsOneWidget);
 
       await tester.tap(find.text('Profile'));
+      await tester.pump();
+      await tester.runAsync(() async {
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+      });
       await tester.pumpAndSettle();
 
       expect(find.byType(AccountProfileScreen), findsOneWidget);
@@ -129,8 +144,7 @@ void main() {
         createdAt: now,
       ));
 
-      await tester.pumpWidget(buildTestWidget(const AccountProfileScreen()));
-      await tester.pumpAndSettle();
+      await pumpAndAwaitProfileLoad(tester, const AccountProfileScreen());
 
       expect(sessionManager.activeUserId, equals(initialUserId));
       expect(sessionManager.activeSessionType, equals(SessionType.offline));
@@ -155,8 +169,7 @@ void main() {
         createdAt: now,
       ));
 
-      await tester.pumpWidget(buildTestWidget(const AccountProfileScreen()));
-      await tester.pumpAndSettle();
+      await pumpAndAwaitProfileLoad(tester, const AccountProfileScreen());
 
       final textFields = tester.widgetList<TextField>(find.byType(TextField)).toList();
       expect(textFields.isNotEmpty, isTrue);
@@ -194,8 +207,7 @@ void main() {
         createdAt: now,
       ));
 
-      await tester.pumpWidget(buildTestWidget(const AccountProfileScreen()));
-      await tester.pumpAndSettle();
+      await pumpAndAwaitProfileLoad(tester, const AccountProfileScreen());
 
       final textFields = tester.widgetList<TextField>(find.byType(TextField)).toList();
       expect(textFields.length, equals(2));
@@ -231,8 +243,7 @@ void main() {
         createdAt: now,
       ));
 
-      await tester.pumpWidget(buildTestWidget(const AccountProfileScreen()));
-      await tester.pumpAndSettle();
+      await pumpAndAwaitProfileLoad(tester, const AccountProfileScreen());
 
       final textFields = tester.widgetList<TextField>(find.byType(TextField)).toList();
       expect(textFields.first.controller?.text, equals('No Photo User'));
@@ -247,8 +258,7 @@ void main() {
         sessionType: SessionType.offline,
       );
 
-      await tester.pumpWidget(buildTestWidget(const ProfileScreen()));
-      await tester.pumpAndSettle();
+      await pumpAndAwaitProfileLoad(tester, const ProfileScreen());
 
       expect(find.byType(AccountProfileScreen), findsOneWidget);
       expect(find.text('Profile'), findsOneWidget);
@@ -274,7 +284,27 @@ void main() {
         createdAt: now,
       ));
 
-      await tester.pumpWidget(buildTestWidget(const AccountProfileScreen()));
+      await pumpAndAwaitProfileLoad(
+        tester,
+        Builder(
+          builder: (context) => Scaffold(
+            body: ElevatedButton(
+              onPressed: () => Navigator.push(
+                context,
+                MaterialPageRoute<void>(
+                  builder: (_) => const AccountProfileScreen(),
+                ),
+              ),
+              child: const Text('Open'),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.text('Open'));
+      await tester.pump();
+      await tester.runAsync(() async {
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+      });
       await tester.pumpAndSettle();
 
       // Tap textfield and change name
@@ -283,6 +313,10 @@ void main() {
 
       // Tap Save
       await tester.tap(find.text('Save'));
+      await tester.pump();
+      await tester.runAsync(() async {
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+      });
       await tester.pumpAndSettle();
 
       expect(userRepo.currentUser?.displayName, equals('Custom New Name'));
