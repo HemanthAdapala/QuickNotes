@@ -66,11 +66,13 @@ typedef _FilterPill = FilterPill;
 class HomeScreen extends StatefulWidget {
   final bool? initialShowTasks;
   final String? focusedTaskId;
+  final bool allowEstablishSession;
 
   const HomeScreen({
     super.key,
     this.initialShowTasks,
     this.focusedTaskId,
+    this.allowEstablishSession = false,
   });
 
   @override
@@ -229,7 +231,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
     final sessionManager = SessionManager();
     await sessionManager.init();
-    if (sessionManager.isAuthenticated &&
+    if (widget.allowEstablishSession &&
+        sessionManager.isAuthenticated &&
         !sessionManager.hasEstablishedSession) {
       await sessionManager.markSessionEstablished();
     }

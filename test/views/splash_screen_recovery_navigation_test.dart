@@ -649,4 +649,188 @@ void main() {
       expect(find.byType(ProfileScreen), findsNothing);
     });
   });
+
+  group('Hardening #3 Option C — Splash to HomeSession Establishment Guard', () {
+    testWidgets('detectionFailed routes to HomeScreen(allowEstablishSession: false) and preserves recovery on next cold launch', (tester) async {
+      const userId = 'usr_hardening3_detect_fail_1';
+      await SessionManager().clearSession();
+      await SessionManager().setOnboardingCompleted();
+      await SessionManager().saveSession(
+        userId: userId,
+        sessionType: SessionType.google,
+      );
+
+      final fakeDb = FakeDatabaseService();
+      await tester.runAsync(() async {
+        await fakeDb.database;
+      });
+
+      final fakeRepo = FakeSplashUserRepository();
+      fakeRepo.userToReturn = CurrentUser(
+        id: userId,
+        email: 'failsafe2@example.com',
+        displayName: 'Failsafe Launch User',
+        sessionType: SessionType.google,
+        isOffline: false,
+        createdAt: DateTime.utc(2026, 1, 1),
+      );
+
+      // Launch 1: detectionFailed -> fail-safe to HomeScreen without establishing session
+      final failDetector = FakeSplashRecoveryDetector(
+        resultToReturn: const FirstRunRecoveryResult.detectionFailed(
+          failureReason: 'Drive permission denied',
+        ),
+      );
+      final controller1 = SplashController(
+        secureStorage: FakeFlutterSecureStorage(secureStorageData),
+        sessionManager: SessionManager(),
+        userRepository: fakeRepo,
+        databaseService: fakeDb,
+        recoveryDetector: failDetector,
+      );
+
+      await tester.pumpWidget(createSplashTestWidget(controller: controller1));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 1600));
+      await tester.pump(const Duration(milliseconds: 500));
+
+      expect(find.byType(HomeScreen), findsOneWidget);
+      expect(
+        tester.widget<HomeScreen>(find.byType(HomeScreen)).allowEstablishSession,
+        isFalse,
+      );
+      // Let HomeScreen._loadUserData() run to completion
+      await tester.runAsync(() async {
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+      });
+      await tester.pump();
+
+      expect(SessionManager().hasEstablishedSession, isFalse);
+
+      // Launch 2: Drive is now authorized and finds eligible backup -> MUST re-evaluate & enter recovery
+      final eligibleDetector = FakeSplashRecoveryDetector(
+        resultToReturn: eligibleResult,
+      );
+      final controller2 = SplashController(
+        secureStorage: FakeFlutterSecureStorage(secureStorageData),
+        sessionManager: SessionManager(),
+        userRepository: fakeRepo,
+        databaseService: fakeDb,
+        recoveryDetector: eligibleDetector,
+      );
+
+      final dest2 = await controller2.initializeAndDetermineDestination(
+        minDisplayDuration: Duration.zero,
+      );
+      expect(eligibleDetector.checkEligibilityCalls, equals(1));
+      expect(dest2, equals(SplashDestination.recovery));
+
+      await tester.pump(const Duration(seconds: 11));
+    });
+
+    testWidgets('noRecoveryRequired routes to HomeScreen(allowEstablishSession: true) and skips detector on next cold launch', (tester) async {
+      const userId = 'usr_hardening3_no_rec_1';
+      await SessionManager().clearSession();
+      await SessionManager().setOnboardingCompleted();
+      await SessionManager().saveSession(
+        userId: userId,
+        sessionType: SessionType.google,
+      );
+
+      final fakeDb = FakeDatabaseService();
+      await tester.runAsync(() async {
+        await fakeDb.database;
+      });
+
+      final fakeRepo = FakeSplashUserRepository();
+      fakeRepo.userToReturn = CurrentUser(
+        id: userId,
+        email: 'nobackup@example.com',
+        displayName: 'No Backup User',
+        sessionType: SessionType.google,
+        isOffline: false,
+        createdAt: DateTime.utc(2026, 1, 1),
+      );
+
+      final noRecoveryDetector = FakeSplashRecoveryDetector(
+        resultToReturn: const FirstRunRecoveryResult.noRecoveryRequired(),
+      );
+      final controller1 = SplashController(
+        secureStorage: FakeFlutterSecureStorage(secureStorageData),
+        sessionManager: SessionManager(),
+        userRepository: fakeRepo,
+        databaseService: fakeDb,
+        recoveryDetector: noRecoveryDetector,
+      );
+
+      await tester.pumpWidget(createSplashTestWidget(controller: controller1));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 1600));
+      await tester.pump(const Duration(milliseconds: 500));
+
+      expect(find.byType(HomeScreen), findsOneWidget);
+      expect(
+        tester.widget<HomeScreen>(find.byType(HomeScreen)).allowEstablishSession,
+        isTrue,
+      );
+      // Let HomeScreen._loadUserData() run to completion and call markSessionEstablished()
+      await tester.runAsync(() async {
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+      });
+      await tester.pump();
+
+      expect(SessionManager().hasEstablishedSession, isTrue);
+
+      // Next cold launch short-circuits directly to Home without calling detector again
+      final secondDetector = FakeSplashRecoveryDetector(
+        resultToReturn: eligibleResult,
+      );
+      final controller2 = SplashController(
+        secureStorage: FakeFlutterSecureStorage(secureStorageData),
+        sessionManager: SessionManager(),
+        userRepository: fakeRepo,
+        databaseService: fakeDb,
+        recoveryDetector: secondDetector,
+      );
+      final dest2 = await controller2.initializeAndDetermineDestination(
+        minDisplayDuration: Duration.zero,
+      );
+      expect(dest2, equals(SplashDestination.home));
+      expect(secondDetector.checkEligibilityCalls, equals(0));
+
+      await tester.pump(const Duration(seconds: 11));
+    });
+
+    testWidgets('HomeScreen default allowEstablishSession=false does not mark session established', (tester) async {
+      const userId = 'usr_hardening3_default_home_1';
+      await SessionManager().clearSession();
+      await SessionManager().setOnboardingCompleted();
+      await SessionManager().saveSession(
+        userId: userId,
+        sessionType: SessionType.google,
+      );
+      expect(SessionManager().hasEstablishedSession, isFalse);
+
+      await tester.pumpWidget(
+        MultiProvider(
+          providers: [
+            ChangeNotifierProvider(create: (_) => NotesProvider()),
+            ChangeNotifierProvider(create: (_) => TasksProvider()),
+            ChangeNotifierProvider(create: (_) => SettingsProvider()),
+          ],
+          child: const MaterialApp(
+            home: HomeScreen(),
+          ),
+        ),
+      );
+      await tester.runAsync(() async {
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+      });
+      await tester.pump();
+
+      expect(SessionManager().hasEstablishedSession, isFalse);
+
+      await tester.pump(const Duration(seconds: 11));
+    });
+  });
 }

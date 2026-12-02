@@ -10,6 +10,7 @@ import 'package:quick_notes/models/auto_backup_config.dart';
 import 'package:quick_notes/models/auto_backup_frequency.dart';
 import 'package:quick_notes/models/folder.dart';
 import 'package:quick_notes/models/note.dart';
+import 'package:quick_notes/models/session_state.dart';
 import 'package:quick_notes/models/session_type.dart';
 import 'package:quick_notes/repositories/folders_repository.dart';
 import 'package:quick_notes/repositories/notes_repository.dart';
@@ -20,10 +21,13 @@ import 'package:quick_notes/services/backup/auto_backup_scheduler.dart';
 import 'package:quick_notes/services/backup/backup_engine.dart';
 import 'package:quick_notes/services/backup/backup_manifest.dart';
 import 'package:quick_notes/services/backup/backup_operation_lock.dart';
+import 'package:quick_notes/services/backup/backup_result.dart';
 import 'package:quick_notes/services/backup/backup_storage_adapter.dart';
+import 'package:quick_notes/services/backup/backup_validation_result.dart';
 import 'package:quick_notes/services/backup/drive_storage_exception.dart';
 import 'package:quick_notes/services/backup/remote_backup_metadata.dart';
 import 'package:quick_notes/services/backup/restore_engine.dart';
+import 'package:quick_notes/services/backup/restore_result.dart';
 import 'package:quick_notes/services/database_service.dart';
 import 'package:quick_notes/services/session_manager.dart';
 
@@ -892,4 +896,274 @@ void main() {
       expect(ctrl.operationState, equals(BackupOperationState.idle));
     });
   });
+
+  group('Recovery Hardening #1 — Session Establishment User ID Guard', () {
+    BackupManifest buildTestManifest() => BackupManifest(
+          formatVersion: 1,
+          backupId: 'bkp_session_guard_1',
+          createdAt: DateTime.utc(2026, 12, 1),
+          databaseSchemaVersion: 18,
+          identity: BackupManifestIdentity(
+            provider: 'google',
+            providerUserIdHash: 'hash_guard_test',
+          ),
+          contents: BackupContentCounts(
+            folders: 0,
+            notes: 1,
+            tasks: 0,
+            attachments: 0,
+          ),
+          checksums: const {'manifest': 'chk_guard'},
+        );
+
+    BackupRestoreController buildGuardedController({
+      required _SpySessionManager spySession,
+      required Directory backupDir,
+    }) {
+      final manifest = buildTestManifest();
+      return BackupRestoreController(
+        backupEngine: _StubBackupEngine(
+          manifest: manifest,
+          backupDir: backupDir,
+        ),
+        restoreEngine: _StubRestoreEngine(manifest: manifest),
+        storageAdapter: MockTestStorageAdapter(),
+        sessionManager: spySession,
+      );
+    }
+
+    setUp(() async {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.clear();
+    });
+
+    test('1. Upload with no active user (null) does NOT call markSessionEstablished or persist unknown_user', () async {
+      final spySession = _SpySessionManager(activeUserIdValue: null);
+      final ctrl = buildGuardedController(
+        spySession: spySession,
+        backupDir: tempBackupDir,
+      );
+
+      final meta = await ctrl.uploadCloudBackup(
+        customBackupDir: tempBackupDir,
+        customDocumentsDir: tempDocsDir,
+      );
+
+      expect(meta, isNotNull);
+      expect(spySession.markSessionEstablishedCalls, isEmpty);
+      final prefs = await SharedPreferences.getInstance();
+      expect(prefs.containsKey('session_established_unknown_user'), isFalse);
+      expect(prefs.containsKey('session_established_'), isFalse);
+    });
+
+    test('2. Cloud restore with no active user (null) does NOT call markSessionEstablished or persist unknown_user', () async {
+      final spySession = _SpySessionManager(activeUserIdValue: null);
+      final ctrl = buildGuardedController(
+        spySession: spySession,
+        backupDir: tempBackupDir,
+      );
+
+      final result = await ctrl.downloadAndRestoreCloudBackup(
+        remoteFileId: 'remote_guard_1',
+        tempDownloadDir: tempBackupDir,
+        customDocumentsDir: tempDocsDir,
+      );
+
+      expect(result, isNotNull);
+      expect(result!.success, isTrue);
+      expect(spySession.markSessionEstablishedCalls, isEmpty);
+      final prefs = await SharedPreferences.getInstance();
+      expect(prefs.containsKey('session_established_unknown_user'), isFalse);
+      expect(prefs.containsKey('session_established_'), isFalse);
+    });
+
+    test('3. Upload and cloud restore with valid active user still establish session for that user ID', () async {
+      const validUserId = 'usr_test123';
+      final spySessionUpload = _SpySessionManager(activeUserIdValue: validUserId);
+      final ctrlUpload = buildGuardedController(
+        spySession: spySessionUpload,
+        backupDir: tempBackupDir,
+      );
+
+      final meta = await ctrlUpload.uploadCloudBackup(
+        customBackupDir: tempBackupDir,
+        customDocumentsDir: tempDocsDir,
+      );
+      expect(meta, isNotNull);
+      expect(spySessionUpload.markSessionEstablishedCalls, equals([validUserId]));
+
+      final prefsAfterUpload = await SharedPreferences.getInstance();
+      expect(prefsAfterUpload.getBool('session_established_$validUserId'), isTrue);
+      expect(prefsAfterUpload.containsKey('session_established_unknown_user'), isFalse);
+
+      await prefsAfterUpload.clear();
+
+      final spySessionRestore = _SpySessionManager(activeUserIdValue: validUserId);
+      final ctrlRestore = buildGuardedController(
+        spySession: spySessionRestore,
+        backupDir: tempBackupDir,
+      );
+
+      final restoreRes = await ctrlRestore.downloadAndRestoreCloudBackup(
+        remoteFileId: 'remote_guard_valid',
+        tempDownloadDir: tempBackupDir,
+        customDocumentsDir: tempDocsDir,
+      );
+      expect(restoreRes?.success, isTrue);
+      expect(spySessionRestore.markSessionEstablishedCalls, equals([validUserId]));
+
+      final prefsAfterRestore = await SharedPreferences.getInstance();
+      expect(prefsAfterRestore.getBool('session_established_$validUserId'), isTrue);
+      expect(prefsAfterRestore.containsKey('session_established_unknown_user'), isFalse);
+    });
+
+    test('4. Upload and cloud restore with empty active user ID do NOT call markSessionEstablished', () async {
+      final spySession = _SpySessionManager(activeUserIdValue: '');
+      final ctrl = buildGuardedController(
+        spySession: spySession,
+        backupDir: tempBackupDir,
+      );
+
+      final meta = await ctrl.uploadCloudBackup(
+        customBackupDir: tempBackupDir,
+        customDocumentsDir: tempDocsDir,
+      );
+      expect(meta, isNotNull);
+
+      final restoreRes = await ctrl.downloadAndRestoreCloudBackup(
+        remoteFileId: 'remote_guard_empty',
+        tempDownloadDir: tempBackupDir,
+        customDocumentsDir: tempDocsDir,
+      );
+      expect(restoreRes?.success, isTrue);
+
+      expect(spySession.markSessionEstablishedCalls, isEmpty);
+      final prefs = await SharedPreferences.getInstance();
+      expect(prefs.containsKey('session_established_'), isFalse);
+      expect(prefs.containsKey('session_established_unknown_user'), isFalse);
+    });
+  });
+}
+
+class _SpySessionManager extends Fake implements SessionManager {
+  final String? activeUserIdValue;
+  final List<String?> markSessionEstablishedCalls = [];
+
+  _SpySessionManager({required this.activeUserIdValue});
+
+  @override
+  bool get isInitialized => true;
+
+  @override
+  String? get activeUserId => activeUserIdValue;
+
+  @override
+  String get userId => activeUserIdValue ?? '';
+
+  @override
+  SessionType get activeSessionType => SessionType.google;
+
+  @override
+  bool get isLoggedIn =>
+      activeUserIdValue != null && activeUserIdValue!.isNotEmpty;
+
+  @override
+  bool get isAuthenticated => isLoggedIn;
+
+  @override
+  bool get isOffline => false;
+
+  @override
+  bool get hasCompletedOnboarding => true;
+
+  @override
+  SessionState get currentSessionState =>
+      isLoggedIn ? SessionState.authenticated : SessionState.noSession;
+
+  @override
+  bool get hasEstablishedSession => false;
+
+  @override
+  Future<void> init() async {}
+
+  @override
+  Future<void> markSessionEstablished({String? userId}) async {
+    markSessionEstablishedCalls.add(userId);
+    final targetId = userId ?? activeUserIdValue;
+    if (targetId == null || targetId.isEmpty) return;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool('session_established_$targetId', true);
+  }
+}
+
+class _StubBackupEngine extends Fake implements BackupEngine {
+  final BackupManifest manifest;
+  final Directory backupDir;
+
+  _StubBackupEngine({
+    required this.manifest,
+    required this.backupDir,
+  });
+
+  @override
+  Future<BackupResult> createBackup({
+    Directory? customBackupDir,
+    Directory? customDocumentsDir,
+    BackupMode mode = BackupMode.manual,
+  }) async {
+    final dir = customBackupDir ?? backupDir;
+    if (!dir.existsSync()) dir.createSync(recursive: true);
+    final file = File(p.join(dir.path, 'stub_upload.qnb'))
+      ..writeAsStringSync('stub_qnb_payload');
+    return BackupResult.success(
+      filePath: file.path,
+      backupId: manifest.backupId,
+      createdAt: manifest.createdAt,
+      fileSize: file.lengthSync(),
+      noteCount: manifest.contents.notes,
+      folderCount: manifest.contents.folders,
+      taskCount: manifest.contents.tasks,
+      attachmentCount: manifest.contents.attachments,
+      validationResult: BackupValidationResult.success(
+        formatVersion: manifest.formatVersion,
+        databaseSchemaVersion: manifest.databaseSchemaVersion,
+        backupId: manifest.backupId,
+        identityStatus: BackupIdentityStatus.match,
+        schemaStatus: BackupSchemaStatus.exactMatch,
+        manifest: manifest,
+      ),
+    );
+  }
+}
+
+class _StubRestoreEngine extends Fake implements RestoreEngine {
+  final BackupManifest manifest;
+
+  _StubRestoreEngine({required this.manifest});
+
+  @override
+  Future<RestoreResult> restoreFromBackup({
+    required String backupFilePath,
+    Directory? customDocumentsDir,
+    bool forceOfflineOverride = false,
+  }) async {
+    return RestoreResult.success(
+      backupId: manifest.backupId,
+      restoredAt: DateTime.utc(2026, 12, 1),
+      folderCount: manifest.contents.folders,
+      noteCount: manifest.contents.notes,
+      taskCount: manifest.contents.tasks,
+      attachmentCount: manifest.contents.attachments,
+      identityStatus: BackupIdentityStatus.match,
+      validationResult: BackupValidationResult.success(
+        formatVersion: manifest.formatVersion,
+        databaseSchemaVersion: manifest.databaseSchemaVersion,
+        backupId: manifest.backupId,
+        identityStatus: BackupIdentityStatus.match,
+        schemaStatus: BackupSchemaStatus.exactMatch,
+        manifest: manifest,
+      ),
+      safetySnapshotPath: '',
+    );
+  }
 }

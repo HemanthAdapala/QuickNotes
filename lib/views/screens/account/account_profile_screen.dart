@@ -26,7 +26,13 @@ import '../../widgets/quick_notes_liquid_glass_back_button.dart';
 ///   with verified badge, and "Google Account Connected" status.
 class AccountProfileScreen extends StatefulWidget {
   final bool isSetupFlow;
-  const AccountProfileScreen({super.key, this.isSetupFlow = false});
+  final bool recoveryResolved;
+
+  const AccountProfileScreen({
+    super.key,
+    this.isSetupFlow = false,
+    this.recoveryResolved = false,
+  });
 
   @override
   State<AccountProfileScreen> createState() => _AccountProfileScreenState();
@@ -57,11 +63,20 @@ class _AccountProfileScreenState extends State<AccountProfileScreen> {
     );
   }
 
+  Future<void> _markSessionEstablishedIfAuthenticated({String? userId}) async {
+    if (!widget.recoveryResolved) return;
+    final sessionManager = SessionManager();
+    await sessionManager.init();
+    if (sessionManager.isAuthenticated) {
+      await sessionManager.markSessionEstablished(userId: userId);
+    }
+  }
+
   Future<void> _handleSkip() async {
     HapticFeedback.lightImpact();
     FocusScope.of(context).unfocus();
     if (widget.isSetupFlow || !Navigator.canPop(context)) {
-      await SessionManager().markSessionEstablished();
+      await _markSessionEstablishedIfAuthenticated();
       _navigateToHome();
     } else {
       Navigator.pop(context);
@@ -247,7 +262,7 @@ class _AccountProfileScreenState extends State<AccountProfileScreen> {
     );
 
     if (widget.isSetupFlow || !Navigator.canPop(context)) {
-      await SessionManager().markSessionEstablished(userId: activeId);
+      await _markSessionEstablishedIfAuthenticated(userId: activeId);
       _navigateToHome();
     } else {
       Navigator.pop(context);

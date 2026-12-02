@@ -132,7 +132,10 @@ class _SplashScreenState extends State<SplashScreen>
                         recoveryResult: _splashController.recoveryResult!,
                         navigateToProfileOnComplete: false,
                       )
-                    : const HomeScreen(),
+                    : HomeScreen(
+                        allowEstablishSession:
+                            _splashController.isRecoveryResolvedForSession,
+                      ),
               ),
             );
           },
@@ -148,7 +151,10 @@ class _SplashScreenState extends State<SplashScreen>
         );
         break;
       case SplashDestination.home:
-        nextScreen = const HomeScreen();
+        nextScreen = HomeScreen(
+          allowEstablishSession:
+              _splashController.isRecoveryResolvedForSession,
+        );
         break;
     }
 

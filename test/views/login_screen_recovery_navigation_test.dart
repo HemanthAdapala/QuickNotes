@@ -723,4 +723,79 @@ void main() {
       await tester.pump(const Duration(seconds: 11));
     });
   });
+
+  group('Hardening #3 Option C — Recovery Resolution Forwarding', () {
+    testWidgets('LoginScreen forwards recoveryResolved: false on detectionFailed', (tester) async {
+      final fakeDetector = MockRecoveryDetector(
+        resultToReturn: const FirstRunRecoveryResult.detectionFailed(
+          failureReason: 'permissionDenied',
+        ),
+        storageAdapter: fakeStorage,
+      );
+      final controller = createLoginController(detector: fakeDetector);
+
+      await tester.pumpWidget(createLoginTestWidget(controller: controller));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+
+      await tester.tap(find.text('Continue with Google'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+
+      expect(findSetupProfileScreen, findsOneWidget);
+      final profileWidget = tester.widget<ProfileScreen>(findSetupProfileScreen);
+      expect(profileWidget.recoveryResolved, isFalse);
+
+      await tester.pump(const Duration(seconds: 11));
+    });
+
+    testWidgets('LoginScreen forwards recoveryResolved: true on noRecoveryRequired', (tester) async {
+      final fakeDetector = MockRecoveryDetector(
+        resultToReturn: const FirstRunRecoveryResult.noRecoveryRequired(),
+        storageAdapter: fakeStorage,
+      );
+      final controller = createLoginController(detector: fakeDetector);
+
+      await tester.pumpWidget(createLoginTestWidget(controller: controller));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+
+      await tester.tap(find.text('Continue with Google'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+
+      expect(findSetupProfileScreen, findsOneWidget);
+      final profileWidget = tester.widget<ProfileScreen>(findSetupProfileScreen);
+      expect(profileWidget.recoveryResolved, isTrue);
+
+      await tester.pump(const Duration(seconds: 11));
+    });
+
+    testWidgets('FirstRunRecoveryFlow forwards recoveryResolved: true into ProfileScreen on completion', (tester) async {
+      final recoveryController = FirstRunRecoveryController(
+        recoveryResult: eligibleResult,
+        restoreEngine: fakeRestoreEngine,
+        storageAdapter: fakeStorage,
+        completionStore: completionStore,
+        customTempDir: tempTestDir,
+      );
+
+      await tester.pumpWidget(createRecoveryFlowWidget(
+        result: eligibleResult,
+        controller: recoveryController,
+      ));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+
+      await recoveryController.keepLocalData();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+
+      expect(findSetupProfileScreen, findsOneWidget);
+      final profileWidget = tester.widget<ProfileScreen>(findSetupProfileScreen);
+      expect(profileWidget.recoveryResolved, isTrue);
+
+      await tester.pump(const Duration(seconds: 11));
+    });
+  });
 }

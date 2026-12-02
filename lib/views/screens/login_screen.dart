@@ -65,7 +65,12 @@ class _FirstRunRecoveryFlowState extends State<FirstRunRecoveryFlow> {
       _hasNavigated = true;
       if (widget.navigateToProfileOnComplete) {
         Navigator.of(context).pushReplacement(
-          buildPageRoute(const ProfileScreen(isSetupFlow: true)),
+          buildPageRoute(
+            const ProfileScreen(
+              isSetupFlow: true,
+              recoveryResolved: true,
+            ),
+          ),
         );
       } else {
         unawaited(SessionManager().markSessionEstablished());
@@ -192,8 +197,17 @@ class _LoginScreenState extends State<LoginScreen> {
         );
         break;
       case LoginResult.navigateToProfile:
+        final recResult = _controller.recoveryResult;
+        final recoveryResolved = recResult != null &&
+            !recResult.hasFailed &&
+            !recResult.isEligible;
         Navigator.of(context).pushReplacement(
-          buildPageRoute(const ProfileScreen(isSetupFlow: true)),
+          buildPageRoute(
+            ProfileScreen(
+              isSetupFlow: true,
+              recoveryResolved: recoveryResolved,
+            ),
+          ),
         );
         break;
       case LoginResult.navigateToHome:

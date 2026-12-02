@@ -379,6 +379,14 @@ class BackupRestoreController extends ChangeNotifier {
   RemoteBackupMetadata? _lastUploadedCloudBackup;
   RemoteBackupMetadata? get lastUploadedCloudBackup => _lastUploadedCloudBackup;
 
+  Future<void> _markSessionEstablishedIfActiveUser() async {
+    final activeUserId = _sessionManager.activeUserId;
+    if (activeUserId == null || activeUserId.trim().isEmpty) {
+      return;
+    }
+    await _sessionManager.markSessionEstablished(userId: activeUserId);
+  }
+
   // ── 2. Cloud Backup Upload ────────────────────────────────────────────────
   /// Always generates a fresh point-in-time `.qnb` snapshot from the live
   /// SQLite database and attachments before uploading to Google Drive.
@@ -386,10 +394,10 @@ class BackupRestoreController extends ChangeNotifier {
     Directory? customBackupDir,
     Directory? customDocumentsDir,
   }) async {
-    final userId = _sessionManager.activeUserId ?? 'unknown_user';
+    final lockUserId = _sessionManager.activeUserId ?? 'unknown_user';
     final acquired = await _backupLock.acquire(
       operation: 'manual_upload',
-      userId: userId,
+      userId: lockUserId,
     );
     if (!acquired) {
       _errorMessage =
@@ -438,7 +446,7 @@ class BackupRestoreController extends ChangeNotifier {
 
         _lastUploadedCloudBackup = remoteMetadata;
         _isDriveAuthorized = true;
-        await _sessionManager.markSessionEstablished(userId: userId);
+        await _markSessionEstablishedIfActiveUser();
         final preservedWarning =
             freshResult.warnings.isNotEmpty ? freshResult.warnings.join('\n') : null;
         _infoMessage = 'Backup uploaded to Google Drive successfully.';
@@ -641,10 +649,10 @@ class BackupRestoreController extends ChangeNotifier {
     Directory? customDocumentsDir,
     bool forceOfflineOverride = false,
   }) async {
-    final userId = _sessionManager.activeUserId ?? 'unknown_user';
+    final lockUserId = _sessionManager.activeUserId ?? 'unknown_user';
     final acquired = await _backupLock.acquire(
       operation: 'manual_restore',
-      userId: userId,
+      userId: lockUserId,
     );
     if (!acquired) {
       _errorMessage =
@@ -680,7 +688,7 @@ class BackupRestoreController extends ChangeNotifier {
 
         _lastRestoreResult = result;
         if (result.success) {
-          await _sessionManager.markSessionEstablished(userId: userId);
+          await _markSessionEstablishedIfActiveUser();
           _applyRestoreSuccessMessages(result, isCloud: true);
         } else {
           _errorMessage = mapRestoreError(result);

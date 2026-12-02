@@ -27,6 +27,13 @@ class SplashController {
   FirstRunRecoveryResult? _recoveryResult;
   FirstRunRecoveryResult? get recoveryResult => _recoveryResult;
 
+  /// Whether first-run recovery detection explicitly resolved with no recovery
+  /// required (as opposed to failing detection or never running).
+  bool get isRecoveryResolvedForSession =>
+      _recoveryResult != null &&
+      !_recoveryResult!.hasFailed &&
+      !_recoveryResult!.isEligible;
+
   SplashController({
     FlutterSecureStorage? secureStorage,
     SessionManager? sessionManager,
