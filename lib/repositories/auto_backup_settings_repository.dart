@@ -34,13 +34,23 @@ class AutoBackupSettingsRepository {
     return _prefs!;
   }
 
+  /// Forces reloading underlying [SharedPreferences] from disk so background
+  /// isolates observe schedule/frequency updates written by another isolate.
+  Future<void> reload() async {
+    final prefs = await _getPrefs();
+    await prefs.reload();
+  }
+
   /// Retrieves the Auto Backup configuration for [userId].
   ///
   /// Returns a clean default [AutoBackupConfig.initial] if:
   /// - The user has no saved configuration (new user).
   /// - The persisted JSON string is malformed or corrupted.
   /// - [userId] is invalid.
-  Future<AutoBackupConfig> getConfig(String userId) async {
+  Future<AutoBackupConfig> getConfig(
+    String userId, {
+    bool reload = false,
+  }) async {
     final trimmedId = userId.trim();
     if (trimmedId.isEmpty) {
       return AutoBackupConfig.initial(userId);
@@ -48,6 +58,9 @@ class AutoBackupSettingsRepository {
 
     try {
       final prefs = await _getPrefs();
+      if (reload) {
+        await prefs.reload();
+      }
       final key = storageKeyForUser(trimmedId);
       final rawJson = prefs.getString(key);
 

@@ -126,9 +126,9 @@ Future<bool> executeAutoBackupTask({
 
   try {
     final sessManager = sessionManager ?? SessionManager();
-    await sessManager.init();
+    await sessManager.reload();
 
-    // 1. Resolve current active user dynamically
+    // 1. Resolve current active user dynamically from freshly reloaded state
     final activeUserId = sessManager.activeUserId;
     if (activeUserId == null || activeUserId.trim().isEmpty) {
       // No active session: complete work cleanly without infinite retries
@@ -145,33 +145,47 @@ Future<bool> executeAutoBackupTask({
     }
 
     // 3. Delegate execution strictly to AutoBackupCoordinator
-    final coord =
-        coordinator ?? AutoBackupCoordinator(sessionManager: sessManager);
+    final effectiveSettingsRepo =
+        settingsRepository ?? AutoBackupSettingsRepository();
+    await effectiveSettingsRepo.reload();
+
+    final coord = coordinator ??
+        AutoBackupCoordinator(
+          sessionManager: sessManager,
+          settingsRepository: effectiveSettingsRepo,
+        );
     final result = await coord.runBackupIfDue(targetUserId: activeUserId);
 
     if (result.isSuccess) {
       // Successfully backed up: recalculate calendar schedule and register next occurrence
-      final sched =
-          scheduler ?? AutoBackupScheduler(sessionManager: sessManager);
+      final sched = scheduler ??
+          AutoBackupScheduler(
+            sessionManager: sessManager,
+            settingsRepository: effectiveSettingsRepo,
+          );
       await sched.scheduleForUser(activeUserId);
       return true;
     } else if (result.isReauthRequired) {
-      // Re-authentication needed: do not spin in background retry loop
+      // Re-authentication or missing/revoked Google identity: do not spin in background retry loop
       return true;
     } else if (result.isLocked) {
       // Another operation is currently running: do not fight for the lock
       return true;
     } else if (result.isSkipped) {
-      // Not due or frequency is disabled: complete safely
+      // Not due, frequency is disabled, or active user no longer exists: complete safely
       return true;
     } else {
-      // Environmental non-retryable check: insufficient disk space should not loop infinitely in background
+      // Non-retryable permanent environmental / identity errors: do not loop infinitely in background
       final err = result.error?.toLowerCase() ?? '';
-      if (err.contains('disk space') || err.contains('insufficient disk')) {
+      if (err.contains('disk space') ||
+          err.contains('insufficient disk') ||
+          err.contains('no longer exists') ||
+          err.contains('identity mismatch') ||
+          err.contains('missing google identity')) {
         return true;
       }
 
-      // Recoverable error (e.g. temporary network error on cloud upload):
+      // Recoverable error (e.g. temporary network error on cloud upload or Play Services hiccup):
       // Return false to let WorkManager apply its exponential backoff retry policy
       return false;
     }

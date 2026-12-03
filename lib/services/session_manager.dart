@@ -139,3 +139,19 @@ class SessionManager {
     await _secureStorage.delete(key: _keyIdToken);
   }
 }
+
+/// Cross-isolate session refresh helper exposed as an extension so test
+/// doubles implementing [SessionManager] do not require boilerplate stubs.
+extension SessionManagerReload on SessionManager {
+  /// Reloads persisted session values from disk ([SharedPreferences]) so
+  /// background or warm isolates never act on stale cached session identity.
+  Future<void> reload() async {
+    if (!identical(this, SessionManager._instance)) {
+      await init();
+      return;
+    }
+    _prefs ??= await SharedPreferences.getInstance();
+    await _prefs!.reload();
+    _isInitialized = true;
+  }
+}

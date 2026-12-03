@@ -6,8 +6,10 @@ import 'package:path_provider/path_provider.dart';
 import '../../models/auto_backup_config.dart';
 import '../../models/session_type.dart';
 import '../../repositories/auto_backup_settings_repository.dart';
+import '../../repositories/user_identity_repository.dart';
 import '../session_manager.dart';
 import 'backup_engine.dart';
+import 'backup_integrity.dart';
 import 'backup_operation_lock.dart';
 import 'backup_retention_manager.dart';
 import 'backup_storage_adapter.dart';
@@ -151,6 +153,7 @@ class AutoBackupCoordinator {
   final GoogleSignInAuthorizationClient? _authorizationClient;
   final BackupRetentionManager _retentionManager;
   final BackupOperationLock _backupLock;
+  final UserIdentityRepository? _userIdentityRepository;
   final Future<Directory> Function()? _documentsDirectoryProvider;
   final Future<bool> Function()? _googleAuthVerifier;
 
@@ -163,6 +166,7 @@ class AutoBackupCoordinator {
     GoogleSignInAuthorizationClient? authorizationClient,
     BackupRetentionManager? retentionManager,
     BackupOperationLock? backupLock,
+    UserIdentityRepository? userIdentityRepository,
     Future<Directory> Function()? documentsDirectoryProvider,
     Future<bool> Function()? googleAuthVerifier,
   })  : _settingsRepository =
@@ -174,14 +178,22 @@ class AutoBackupCoordinator {
         _authorizationClient = authorizationClient,
         _retentionManager = retentionManager ?? BackupRetentionManager(),
         _backupLock = backupLock ?? BackupOperationLock(),
+        _userIdentityRepository = userIdentityRepository,
         _documentsDirectoryProvider = documentsDirectoryProvider,
         _googleAuthVerifier = googleAuthVerifier;
+
+  bool get _shouldEnforceLocalUserIdentity =>
+      _userIdentityRepository != null ||
+      (_storageAdapter == null &&
+          _authorizationClient == null &&
+          _googleAuthVerifier == null);
 
   /// Whether a backup or restore operation is currently running.
   bool get isBackupRunning => _backupLock.isLocked;
 
   /// Evaluates whether an automated backup can and should run for the active user.
   Future<AutoBackupEligibility> checkEligibility({String? targetUserId}) async {
+    await _sessionManager.reload();
     final activeUserId = _sessionManager.activeUserId;
     if (activeUserId == null || activeUserId.trim().isEmpty) {
       return const AutoBackupEligibility(
@@ -203,6 +215,19 @@ class AutoBackupCoordinator {
       );
     }
 
+    if (_shouldEnforceLocalUserIdentity) {
+      final repo = _userIdentityRepository ?? SqliteUserIdentityRepository();
+      final user = await repo.findUserById(activeUserId);
+      if (user == null) {
+        return const AutoBackupEligibility(
+          isEligible: false,
+          isDue: false,
+          reason: AutoBackupIneligibilityReason.noActiveUser,
+          message: 'Active canonical user no longer exists in local database.',
+        );
+      }
+    }
+
     if (_backupLock.isLocked || await _backupLock.isLockedGlobally()) {
       return const AutoBackupEligibility(
         isEligible: false,
@@ -212,7 +237,10 @@ class AutoBackupCoordinator {
       );
     }
 
-    final config = await _settingsRepository.getConfig(activeUserId);
+    final config = await _settingsRepository.getConfig(
+      activeUserId,
+      reload: true,
+    );
     if (!config.isEnabled) {
       return AutoBackupEligibility(
         isEligible: false,
@@ -291,6 +319,7 @@ class AutoBackupCoordinator {
   ///
   /// Still validates active session, enabled frequency, and concurrency locks.
   Future<AutoBackupResult> runBackupNow({String? targetUserId}) async {
+    await _sessionManager.reload();
     final activeUserId = _sessionManager.activeUserId;
     if (activeUserId == null || activeUserId.trim().isEmpty) {
       return AutoBackupResult.skipped(
@@ -306,13 +335,26 @@ class AutoBackupCoordinator {
       );
     }
 
+    if (_shouldEnforceLocalUserIdentity) {
+      final repo = _userIdentityRepository ?? SqliteUserIdentityRepository();
+      final user = await repo.findUserById(activeUserId);
+      if (user == null) {
+        return AutoBackupResult.skipped(
+          'Active canonical user no longer exists in local database.',
+        );
+      }
+    }
+
     if (_backupLock.isLocked || await _backupLock.isLockedGlobally()) {
       return AutoBackupResult.locked(
         'A backup or restore operation is currently active.',
       );
     }
 
-    final config = await _settingsRepository.getConfig(activeUserId);
+    final config = await _settingsRepository.getConfig(
+      activeUserId,
+      reload: true,
+    );
     if (!config.isEnabled) {
       return AutoBackupResult.skipped(
         'Automatic backup is turned off for this user.',
@@ -471,10 +513,52 @@ class AutoBackupCoordinator {
     String userId,
     AutoBackupConfig config,
   ) async {
-    // 1. Silent, non-interactive auth verification
-    final isAuthorized = await _verifyGoogleAuthSilently();
-    if (!isAuthorized) {
-      const reauthReason =
+    String? expectedGoogleUserId;
+    String? expectedGoogleEmail;
+
+    if (_shouldEnforceLocalUserIdentity) {
+      final repo = _userIdentityRepository ?? SqliteUserIdentityRepository();
+      final user = await repo.findUserById(userId);
+      if (user == null) {
+        return AutoBackupResult.skipped(
+          'Active canonical user no longer exists in local database.',
+        );
+      }
+      final googleIdentity = await repo.findIdentityForUser(userId, 'google');
+      if (googleIdentity == null ||
+          googleIdentity.providerUserId.trim().isEmpty ||
+          googleIdentity.email == null ||
+          googleIdentity.email!.trim().isEmpty) {
+        const missingIdentityReason =
+            'Google identity binding is missing for the active Quick Notes account.';
+        await _settingsRepository.updateBackupStatus(
+          userId: userId,
+          status: AutoBackupStatus.reauthRequired,
+          failureReason: missingIdentityReason,
+        );
+        return AutoBackupResult.reauthRequired(missingIdentityReason);
+      }
+      expectedGoogleUserId = googleIdentity.providerUserId.trim();
+      expectedGoogleEmail = googleIdentity.email!.trim();
+    }
+
+    // 1. Silent, non-interactive auth verification with transient-vs-reauth classification
+    final authCheck = await _checkGoogleAuthSilently(
+      expectedGoogleUserId: expectedGoogleUserId,
+      expectedGoogleEmail: expectedGoogleEmail,
+    );
+    if (authCheck.isTransientFailure) {
+      final transientReason = authCheck.message ??
+          'Temporary network or Google authentication error during Drive check.';
+      await _settingsRepository.updateBackupStatus(
+        userId: userId,
+        status: AutoBackupStatus.failed,
+        failureReason: transientReason,
+      );
+      return AutoBackupResult.failed(transientReason);
+    }
+    if (!authCheck.isAuthorized) {
+      final reauthReason = authCheck.message ??
           'Google Drive authorization is missing, expired, or requires user interaction.';
       await _settingsRepository.updateBackupStatus(
         userId: userId,
@@ -549,12 +633,33 @@ class AutoBackupCoordinator {
         return AutoBackupResult.failed(errorMsg);
       }
 
+      if (expectedGoogleUserId != null) {
+        final expectedStd = BackupIntegrity.sha256String(expectedGoogleUserId);
+        final expectedLegacy =
+            BackupIntegrity.legacyPreP04Sha256String(expectedGoogleUserId);
+        final manifestHash = manifest.identity.providerUserIdHash.trim();
+        if (manifestHash != expectedStd && manifestHash != expectedLegacy) {
+          const identityMismatchError =
+              'Backup manifest identity hash mismatch against active Google identity.';
+          await _settingsRepository.updateBackupStatus(
+            userId: userId,
+            status: AutoBackupStatus.failed,
+            failureReason: identityMismatchError,
+          );
+          return AutoBackupResult.failed(identityMismatchError);
+        }
+      }
+
       // 4. Upload staged archive via BackupStorageAdapter
       final adapter = _storageAdapter ??
           GoogleDriveBackupService(
             googleSignIn: _googleSignIn,
             authorizationClient: _authorizationClient,
             sessionManager: _sessionManager,
+            expectedGoogleUserId: expectedGoogleUserId,
+            expectedGoogleEmail: expectedGoogleEmail,
+            userIdentityRepository: _userIdentityRepository,
+            verifyDriveAccountIdentity: true,
             defaultBackupType: 'automatic',
             nonInteractive: true,
             promptUserForScope: false,
@@ -683,36 +788,54 @@ class AutoBackupCoordinator {
     }
   }
 
-  /// Silent, non-interactive Google Drive authorization verification.
-  ///
-  /// Guarantees that interactive sign-in or consent UI is never invoked from
-  /// background execution.
-  Future<bool> _verifyGoogleAuthSilently() async {
+  /// Silent, non-interactive Google Drive authorization verification with
+  /// structured failure classification so transient network/SDK failures do not
+  /// spuriously mark the account as [AutoBackupStatus.reauthRequired].
+  Future<DriveAuthCheckResult> _checkGoogleAuthSilently({
+    String? expectedGoogleUserId,
+    String? expectedGoogleEmail,
+  }) async {
     if (_googleAuthVerifier != null) {
-      return await _googleAuthVerifier!();
+      final ok = await _googleAuthVerifier!();
+      return DriveAuthCheckResult(
+        status: ok
+            ? DriveAuthCheckStatus.authorized
+            : DriveAuthCheckStatus.reauthRequired,
+      );
     }
 
     try {
       if (_sessionManager.activeSessionType != SessionType.google ||
           !_sessionManager.isLoggedIn) {
-        return false;
+        return const DriveAuthCheckResult(
+          status: DriveAuthCheckStatus.reauthRequired,
+          message: 'Active session is not an authenticated Google session.',
+        );
       }
 
       final adapter = _storageAdapter;
       if (adapter is GoogleDriveBackupService) {
-        return await adapter.isDriveAuthorized();
+        return await adapter.checkDriveAuthorizationStatus();
       }
 
       final verifierService = GoogleDriveBackupService(
         googleSignIn: _googleSignIn,
         authorizationClient: _authorizationClient,
         sessionManager: _sessionManager,
+        expectedGoogleUserId: expectedGoogleUserId,
+        expectedGoogleEmail: expectedGoogleEmail,
+        userIdentityRepository: _userIdentityRepository,
+        verifyDriveAccountIdentity: _shouldEnforceLocalUserIdentity,
         nonInteractive: true,
         promptUserForScope: false,
       );
-      return await verifierService.isDriveAuthorized();
-    } catch (_) {
-      return false;
+      return await verifierService.checkDriveAuthorizationStatus();
+    } catch (e) {
+      return DriveAuthCheckResult(
+        status: DriveAuthCheckStatus.transientFailure,
+        message: AutoBackupConfig.sanitizeFailureReason(e.toString()) ??
+            'Google authorization check failed transiently.',
+      );
     }
   }
 }

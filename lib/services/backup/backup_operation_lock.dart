@@ -1,5 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
+import 'dart:ui';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -34,11 +36,19 @@ class BackupOperationLock {
   DateTime? _lockedAt;
   RandomAccessFile? _heldRaf;
   File? _customLockFile;
+  ReceivePort? _heldPort;
+  String? _heldPortName;
 
   bool get isLocked => _isLocallyLocked || _heldRaf != null;
   String? get currentOperation => _currentOperation;
   String? get lockedUserId => _lockedUserId;
   DateTime? get lockedAt => _lockedAt;
+
+  static String _isolateLockPortName(File targetFile) {
+    final normalized = p.normalize(targetFile.absolute.path);
+    final canonical = Platform.isWindows ? normalized.toLowerCase() : normalized;
+    return 'quick_notes_backup_lock:$canonical';
+  }
 
   /// Resolves the canonical lock file in the application's persistent sandbox.
   ///
@@ -68,6 +78,10 @@ class BackupOperationLock {
   Future<bool> isLockedGlobally({File? lockFile}) async {
     if (_isLocallyLocked || _heldRaf != null) return true;
     final targetFile = await resolveLockFile(lockFile: lockFile);
+    final portName = _isolateLockPortName(targetFile);
+    if (IsolateNameServer.lookupPortByName(portName) != null) {
+      return true;
+    }
     if (!targetFile.existsSync()) return false;
     try {
       final raf = await targetFile.open(mode: FileMode.write);
@@ -102,8 +116,13 @@ class BackupOperationLock {
       return false;
     }
 
-    // 2. Attempt atomic kernel-level file lock (cross-isolate & cross-process mutex)
+    // 2. Check same-process cross-isolate registry + kernel-level OS file lock
     final targetFile = await resolveLockFile(lockFile: lockFile);
+    final portName = _isolateLockPortName(targetFile);
+    if (IsolateNameServer.lookupPortByName(portName) != null) {
+      return false;
+    }
+
     RandomAccessFile raf;
     try {
       if (!targetFile.existsSync()) {
@@ -116,8 +135,25 @@ class BackupOperationLock {
       return false;
     }
 
-    // 3. File lock successfully acquired: record state
+    // Register same-PID cross-isolate mutex port atomically under IsolateNameServer
+    final port = ReceivePort();
+    final registered = IsolateNameServer.registerPortWithName(
+      port.sendPort,
+      portName,
+    );
+    if (!registered) {
+      port.close();
+      try {
+        await raf.unlock();
+        await raf.close();
+      } catch (_) {}
+      return false;
+    }
+
+    // 3. File lock + cross-isolate port successfully acquired: record state
     _heldRaf = raf;
+    _heldPort = port;
+    _heldPortName = portName;
     _isLocallyLocked = true;
     _currentOperation = operation;
     _lockedUserId = userId;
@@ -126,6 +162,7 @@ class BackupOperationLock {
     // 4. Record metadata in SharedPreferences for observability
     try {
       final sp = prefs ?? await SharedPreferences.getInstance();
+      await sp.reload();
       final lockData = jsonEncode({
         'operation': operation,
         'userId': userId,
@@ -145,6 +182,13 @@ class BackupOperationLock {
     _lockedUserId = null;
     _lockedAt = null;
 
+    if (_heldPortName != null) {
+      IsolateNameServer.removePortNameMapping(_heldPortName!);
+      _heldPortName = null;
+    }
+    _heldPort?.close();
+    _heldPort = null;
+
     if (_heldRaf != null) {
       try {
         await _heldRaf!.unlock();
@@ -161,6 +205,13 @@ class BackupOperationLock {
 
   /// Resets local in-memory lock state and releases any held file handles (useful for test isolation).
   void resetLocalState() {
+    if (_heldPortName != null) {
+      IsolateNameServer.removePortNameMapping(_heldPortName!);
+      _heldPortName = null;
+    }
+    _heldPort?.close();
+    _heldPort = null;
+
     if (_heldRaf != null) {
       try {
         _heldRaf!.unlockSync();

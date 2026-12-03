@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:google_sign_in/google_sign_in.dart';
 
 import '../../models/session_type.dart';
+import '../../repositories/user_identity_repository.dart';
 import '../authentication_service.dart';
 import '../database_service.dart';
 import '../session_manager.dart';
@@ -18,6 +19,29 @@ import 'remote_backup_metadata.dart';
 import 'zip_decoder.dart';
 
 typedef AccessTokenProvider = Future<String?> Function();
+
+/// Structured classification for silent Drive authorization checks.
+enum DriveAuthCheckStatus {
+  authorized,
+  reauthRequired,
+  transientFailure,
+}
+
+/// Outcome of [GoogleDriveBackupService.checkDriveAuthorizationStatus].
+class DriveAuthCheckResult {
+  final DriveAuthCheckStatus status;
+  final String? message;
+
+  const DriveAuthCheckResult({
+    required this.status,
+    this.message,
+  });
+
+  bool get isAuthorized => status == DriveAuthCheckStatus.authorized;
+  bool get isReauthRequired => status == DriveAuthCheckStatus.reauthRequired;
+  bool get isTransientFailure =>
+      status == DriveAuthCheckStatus.transientFailure;
+}
 
 /// GoogleDriveBackupService — Concrete implementation of BackupStorageAdapter for Google Drive REST API v3.
 ///
@@ -35,8 +59,14 @@ class GoogleDriveBackupService implements BackupStorageAdapter {
   final GoogleSignInAccount? Function()? _accountProvider;
   final Future<void> Function()? _initializeAuth;
   final HttpClient _httpClient;
+  final bool _customHttpClientProvided;
   final SessionManager _sessionManager;
   final AccessTokenProvider? _customTokenProvider;
+  final String? _expectedGoogleUserId;
+  final String? _expectedGoogleEmail;
+  final UserIdentityRepository? _userIdentityRepository;
+  final bool? _verifyDriveAccountIdentity;
+  final BinaryMessenger? _binaryMessenger;
   final String? defaultBackupType;
   final bool nonInteractive;
   final bool promptUserForScope;
@@ -44,6 +74,7 @@ class GoogleDriveBackupService implements BackupStorageAdapter {
   final Duration _transferTimeout;
   bool? _scopedNonInteractive;
   String? _lastAccessToken;
+  String? _verifiedAccessToken;
 
   bool get isNonInteractive => _scopedNonInteractive ?? nonInteractive;
 
@@ -63,6 +94,11 @@ class GoogleDriveBackupService implements BackupStorageAdapter {
     HttpClient? httpClient,
     SessionManager? sessionManager,
     AccessTokenProvider? customTokenProvider,
+    String? expectedGoogleUserId,
+    String? expectedGoogleEmail,
+    UserIdentityRepository? userIdentityRepository,
+    bool? verifyDriveAccountIdentity,
+    BinaryMessenger? binaryMessenger,
     this.defaultBackupType,
     this.nonInteractive = false,
     this.promptUserForScope = true,
@@ -73,12 +109,18 @@ class GoogleDriveBackupService implements BackupStorageAdapter {
         _customAuthorizationClient = authorizationClient,
         _accountProvider = accountProvider,
         _initializeAuth = initializeAuth,
+        _customHttpClientProvided = httpClient != null,
         _httpClient = httpClient ??
             (HttpClient()
               ..connectionTimeout =
                   connectionTimeout ?? defaultConnectionTimeout),
         _sessionManager = sessionManager ?? SessionManager(),
         _customTokenProvider = customTokenProvider,
+        _expectedGoogleUserId = expectedGoogleUserId,
+        _expectedGoogleEmail = expectedGoogleEmail,
+        _userIdentityRepository = userIdentityRepository,
+        _verifyDriveAccountIdentity = verifyDriveAccountIdentity,
+        _binaryMessenger = binaryMessenger,
         _requestTimeout = requestTimeout ?? defaultRequestTimeout,
         _transferTimeout = transferTimeout ?? defaultTransferTimeout;
 
@@ -88,50 +130,246 @@ class GoogleDriveBackupService implements BackupStorageAdapter {
         _sessionManager.activeSessionType == SessionType.google;
   }
 
-  Future<GoogleSignInAuthorizationClient> _resolveAuthorizationClient() async {
+  bool get _isProductionEnvironment =>
+      !_customHttpClientProvided &&
+      _customAuthorizationClient == null &&
+      _customTokenProvider == null &&
+      identical(_googleSignIn, GoogleSignIn.instance);
+
+  bool get _shouldCheckLocalUserIdentity {
+    if (_userIdentityRepository != null) return true;
+    if (_verifyDriveAccountIdentity == false) return false;
+    return _isProductionEnvironment && _sessionManager.isInitialized;
+  }
+
+  bool get _shouldVerifyDriveAccountIdentity =>
+      _verifyDriveAccountIdentity ?? _isProductionEnvironment;
+
+  Future<({String? userId, String? email})> _resolveExpectedIdentity({
+    bool requireForHeadless = false,
+  }) async {
+    var userId = _expectedGoogleUserId?.trim();
+    var email = _expectedGoogleEmail?.trim();
+
+    if (_shouldCheckLocalUserIdentity) {
+      final activeUserId = _sessionManager.activeUserId?.trim();
+      if (activeUserId == null || activeUserId.isEmpty) {
+        throw const DriveStorageException(
+          type: DriveStorageErrorType.unauthenticated,
+          message:
+              'No active Quick Notes session found for Google Drive access.',
+        );
+      }
+
+      final repo = _userIdentityRepository ?? SqliteUserIdentityRepository();
+      final user = await repo.findUserById(activeUserId);
+      if (user == null) {
+        throw const DriveStorageException(
+          type: DriveStorageErrorType.unauthenticated,
+          message:
+              'Active Quick Notes user no longer exists in local database.',
+        );
+      }
+
+      final identity = await repo.findIdentityForUser(activeUserId, 'google');
+      if (identity == null ||
+          identity.providerUserId.trim().isEmpty ||
+          identity.email == null ||
+          identity.email!.trim().isEmpty) {
+        throw const DriveStorageException(
+          type: DriveStorageErrorType.unauthenticated,
+          message: 'Active Quick Notes user has no bound Google identity.',
+        );
+      }
+
+      final dbGoogleId = identity.providerUserId.trim();
+      final dbGoogleEmail = identity.email!.trim();
+
+      if (userId != null && userId.isNotEmpty && userId != dbGoogleId) {
+        throw const DriveStorageException(
+          type: DriveStorageErrorType.unauthenticated,
+          message:
+              'Expected Google user ID conflicts with local SQLite identity.',
+        );
+      }
+      if (email != null &&
+          email.isNotEmpty &&
+          email.toLowerCase() != dbGoogleEmail.toLowerCase()) {
+        throw const DriveStorageException(
+          type: DriveStorageErrorType.unauthenticated,
+          message:
+              'Expected Google email conflicts with local SQLite identity.',
+        );
+      }
+
+      userId = dbGoogleId;
+      email = dbGoogleEmail;
+    }
+
+    if (requireForHeadless && (email == null || email.isEmpty)) {
+      throw const DriveStorageException(
+        type: DriveStorageErrorType.unauthenticated,
+        message:
+            'Bound Google email is required before accessing Google Drive.',
+      );
+    }
+
+    return (userId: userId, email: email);
+  }
+
+  GoogleSignInAccount? _resolveInMemoryAccount() {
+    if (_accountProvider != null) {
+      return _accountProvider!();
+    }
+    if (identical(_googleSignIn, GoogleSignIn.instance)) {
+      return AuthenticationService().currentAccount;
+    }
+    return null;
+  }
+
+  Future<GoogleSignInAuthorizationClient> _resolveAuthorizationClient({
+    required ({String? userId, String? email}) expectedIdentity,
+  }) async {
+    if (_initializeAuth != null) {
+      await _initializeAuth!();
+    } else if (_customAuthorizationClient == null &&
+        _accountProvider == null &&
+        _binaryMessenger == null &&
+        identical(_googleSignIn, GoogleSignIn.instance)) {
+      await AuthenticationService().ensureInitialized();
+    }
+
+    final account = _resolveInMemoryAccount();
+    if (account != null) {
+      final expectedId = expectedIdentity.userId;
+      if (expectedId != null &&
+          expectedId.isNotEmpty &&
+          account.id.trim() != expectedId) {
+        throw const DriveStorageException(
+          type: DriveStorageErrorType.unauthenticated,
+          message:
+              'Signed-in Google account ID does not match active Quick Notes identity.',
+        );
+      }
+      final expectedEmail = expectedIdentity.email;
+      if (expectedEmail != null &&
+          expectedEmail.isNotEmpty &&
+          account.email.trim().toLowerCase() != expectedEmail.toLowerCase()) {
+        throw const DriveStorageException(
+          type: DriveStorageErrorType.unauthenticated,
+          message:
+              'Signed-in Google account email does not match active Quick Notes identity.',
+        );
+      }
+    }
+
     if (_customAuthorizationClient != null) {
       return _customAuthorizationClient!;
     }
-    if (_initializeAuth != null) {
-      await _initializeAuth!();
-    } else if (identical(_googleSignIn, GoogleSignIn.instance)) {
-      await AuthenticationService().ensureInitialized();
-    }
-    final account = _accountProvider?.call() ??
-        (identical(_googleSignIn, GoogleSignIn.instance)
-            ? AuthenticationService().currentAccount
-            : null);
     if (account != null) {
       return account.authorizationClient;
     }
+
+    // In real GoogleSignIn / headless mode (e.g. Android WorkManager after
+    // process death), NEVER fall back to unscoped GoogleSignIn.instance
+    // authorizationClient because it sends accountEmail == null to Android.
+    final enforceStrictPinning =
+        identical(_googleSignIn, GoogleSignIn.instance) ||
+            _accountProvider != null ||
+            _verifyDriveAccountIdentity == true;
+    if (enforceStrictPinning) {
+      final pinnedEmail = expectedIdentity.email?.trim() ?? '';
+      if (pinnedEmail.isEmpty) {
+        throw const DriveStorageException(
+          type: DriveStorageErrorType.unauthenticated,
+          message:
+              'Cannot authorize Google Drive in background without an email-pinned Google identity.',
+        );
+      }
+      if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
+        return _AndroidAccountPinnedAuthorizationClient(
+          accountEmail: pinnedEmail,
+          binaryMessenger: _binaryMessenger,
+        );
+      }
+      throw const DriveStorageException(
+        type: DriveStorageErrorType.unauthenticated,
+        message:
+            'Google Drive authorization is unavailable without an active Google account session on this platform.',
+      );
+    }
+
     return _googleSignIn.authorizationClient;
   }
 
-  /// Checks non-interactively whether Google Drive authorization has already
-  /// been granted without displaying consent UI.
-  Future<bool> isDriveAuthorized() async {
-    if (!_hasValidGoogleSession()) return false;
-    if (_customTokenProvider != null) {
-      try {
-        final token = await _customTokenProvider!();
-        return token != null && token.isNotEmpty;
-      } catch (_) {
-        return false;
-      }
+  /// Checks non-interactively whether Google Drive authorization is valid and
+  /// classifies failures between missing consent/identity vs transient network
+  /// or Google SDK errors.
+  Future<DriveAuthCheckResult> checkDriveAuthorizationStatus() async {
+    if (!_hasValidGoogleSession()) {
+      return const DriveAuthCheckResult(
+        status: DriveAuthCheckStatus.reauthRequired,
+        message: 'No active Google session exists.',
+      );
     }
+
     try {
-      final authClient = await _resolveAuthorizationClient();
+      final expectedIdentity = await _resolveExpectedIdentity();
+      if (_customTokenProvider != null) {
+        final token = await _customTokenProvider!();
+        if (token != null && token.isNotEmpty) {
+          return const DriveAuthCheckResult(
+            status: DriveAuthCheckStatus.authorized,
+          );
+        }
+        return const DriveAuthCheckResult(
+          status: DriveAuthCheckStatus.reauthRequired,
+          message: 'Google Drive access token is unavailable.',
+        );
+      }
+
+      final authClient = await _resolveAuthorizationClient(
+        expectedIdentity: expectedIdentity,
+      );
       final authz = await authClient.authorizationForScopes(
         const [_driveScope],
       );
       if (authz != null && authz.accessToken.isNotEmpty) {
         _lastAccessToken = authz.accessToken;
-        return true;
+        return const DriveAuthCheckResult(
+          status: DriveAuthCheckStatus.authorized,
+        );
       }
-      return false;
-    } catch (_) {
-      return false;
+      return const DriveAuthCheckResult(
+        status: DriveAuthCheckStatus.reauthRequired,
+        message:
+            'Google Drive authorization is missing, expired, or requires user interaction.',
+      );
+    } catch (e) {
+      final mapped = _mapAuthOrScopeException(e);
+      if (_isTransientAuthErrorType(mapped.type)) {
+        return DriveAuthCheckResult(
+          status: DriveAuthCheckStatus.transientFailure,
+          message: mapped.message,
+        );
+      }
+      return DriveAuthCheckResult(
+        status: DriveAuthCheckStatus.reauthRequired,
+        message: mapped.message,
+      );
     }
+  }
+
+  static bool _isTransientAuthErrorType(DriveStorageErrorType type) {
+    return type == DriveStorageErrorType.networkUnavailable ||
+        type == DriveStorageErrorType.quotaExceeded;
+  }
+
+  /// Checks non-interactively whether Google Drive authorization has already
+  /// been granted without displaying consent UI.
+  Future<bool> isDriveAuthorized() async {
+    final result = await checkDriveAuthorizationStatus();
+    return result.isAuthorized;
   }
 
   /// Explicitly requests Google Drive authorization (`drive.file`) via
@@ -139,7 +377,10 @@ class GoogleDriveBackupService implements BackupStorageAdapter {
   Future<bool> requestDriveAuthorization() async {
     if (!_hasValidGoogleSession()) return false;
     try {
-      final authClient = await _resolveAuthorizationClient();
+      final expectedIdentity = await _resolveExpectedIdentity();
+      final authClient = await _resolveAuthorizationClient(
+        expectedIdentity: expectedIdentity,
+      );
       final existing = await authClient.authorizationForScopes(
         const [_driveScope],
       );
@@ -684,7 +925,10 @@ class GoogleDriveBackupService implements BackupStorageAdapter {
     }
 
     try {
-      final authClient = await _resolveAuthorizationClient();
+      final expectedIdentity = await _resolveExpectedIdentity();
+      final authClient = await _resolveAuthorizationClient(
+        expectedIdentity: expectedIdentity,
+      );
       if (forceRefresh &&
           _lastAccessToken != null &&
           _lastAccessToken!.isNotEmpty) {
@@ -694,6 +938,7 @@ class GoogleDriveBackupService implements BackupStorageAdapter {
           );
         } catch (_) {}
         _lastAccessToken = null;
+        _verifiedAccessToken = null;
       }
 
       // 1. Silent non-interactive authorization check via v7 authorizationClient
@@ -763,8 +1008,15 @@ class GoogleDriveBackupService implements BackupStorageAdapter {
       }
       if (e.code == GoogleSignInExceptionCode.interrupted ||
           lower.contains('network') ||
+          lower.contains('timeout') ||
+          lower.contains('temporarily unavailable') ||
+          lower.contains('connection') ||
           desc.contains('NETWORK_ERROR') ||
-          desc.contains('7:')) {
+          desc.contains('INTERNAL_ERROR') ||
+          desc.contains('7:') ||
+          desc.contains('8:') ||
+          desc.contains('15:') ||
+          desc.contains('20:')) {
         return DriveStorageException(
           type: DriveStorageErrorType.networkUnavailable,
           message:
@@ -825,6 +1077,52 @@ class GoogleDriveBackupService implements BackupStorageAdapter {
     );
   }
 
+  Future<String> _verifyDriveTokenIdentity(String candidateToken) async {
+    final expectedIdentity = await _resolveExpectedIdentity(
+      requireForHeadless: true,
+    );
+    final expectedEmail = expectedIdentity.email!.trim().toLowerCase();
+
+    final aboutMap = await _executeRequest(
+      method: 'GET',
+      uri: Uri.https(
+        _driveApiHost,
+        '/drive/v3/about',
+        const {'fields': 'user(emailAddress,permissionId)'},
+      ),
+      defaultFailureType: DriveStorageErrorType.unauthenticated,
+      skipIdentityVerification: true,
+      initialToken: candidateToken,
+    );
+
+    final verifiedToken = _lastAccessToken ?? candidateToken;
+    final userRaw = aboutMap['user'];
+    final tokenEmail = userRaw is Map
+        ? (userRaw['emailAddress']?.toString().trim() ?? '')
+        : '';
+
+    if (tokenEmail.isEmpty || tokenEmail.toLowerCase() != expectedEmail) {
+      _lastAccessToken = null;
+      _verifiedAccessToken = null;
+      if (verifiedToken.isNotEmpty && _customTokenProvider == null) {
+        try {
+          final authClient = await _resolveAuthorizationClient(
+            expectedIdentity: expectedIdentity,
+          );
+          await authClient.clearAuthorizationToken(accessToken: verifiedToken);
+        } catch (_) {}
+      }
+      throw const DriveStorageException(
+        type: DriveStorageErrorType.unauthenticated,
+        message:
+            'Google Drive access token belongs to a different account than the active Quick Notes identity.',
+      );
+    }
+
+    _verifiedAccessToken = verifiedToken;
+    return verifiedToken;
+  }
+
   Future<Map<String, dynamic>> _executeRequest({
     required String method,
     required Uri uri,
@@ -832,6 +1130,8 @@ class GoogleDriveBackupService implements BackupStorageAdapter {
     List<int>? bodyBytes,
     DriveStorageErrorType defaultFailureType =
         DriveStorageErrorType.uploadFailed,
+    bool skipIdentityVerification = false,
+    String? initialToken,
   }) async {
     final responseBytes = await _executeRawRequest(
       method: method,
@@ -839,6 +1139,8 @@ class GoogleDriveBackupService implements BackupStorageAdapter {
       contentType: contentType,
       bodyBytes: bodyBytes,
       defaultFailureType: defaultFailureType,
+      skipIdentityVerification: skipIdentityVerification,
+      initialToken: initialToken,
     );
 
     if (responseBytes.isEmpty) return {};
@@ -854,6 +1156,8 @@ class GoogleDriveBackupService implements BackupStorageAdapter {
     List<int>? bodyBytes,
     DriveStorageErrorType defaultFailureType =
         DriveStorageErrorType.uploadFailed,
+    bool skipIdentityVerification = false,
+    String? initialToken,
   }) async {
     int maxAttempts = 3;
     bool attemptedAuthRefresh = false;
@@ -861,9 +1165,17 @@ class GoogleDriveBackupService implements BackupStorageAdapter {
     for (int attempt = 1; attempt <= maxAttempts; attempt++) {
       HttpClientRequest? activeRequest;
       try {
-        final token =
+        final reusableInitial =
+            (!attemptedAuthRefresh && attempt == 1) ? initialToken : null;
+        var token = reusableInitial ??
             await _getFreshAccessToken(forceRefresh: attemptedAuthRefresh);
         _lastAccessToken = token;
+
+        if (_shouldVerifyDriveAccountIdentity &&
+            !skipIdentityVerification &&
+            _verifiedAccessToken != token) {
+          token = await _verifyDriveTokenIdentity(token);
+        }
 
         activeRequest =
             await _httpClient.openUrl(method, uri).timeout(_requestTimeout);
@@ -944,7 +1256,10 @@ class GoogleDriveBackupService implements BackupStorageAdapter {
           attemptedAuthRefresh = true;
           if (_customTokenProvider == null) {
             try {
-              final authClient = await _resolveAuthorizationClient();
+              final expectedIdentity = await _resolveExpectedIdentity();
+              final authClient = await _resolveAuthorizationClient(
+                expectedIdentity: expectedIdentity,
+              );
               if (_lastAccessToken != null && _lastAccessToken!.isNotEmpty) {
                 try {
                   await authClient.clearAuthorizationToken(
@@ -953,6 +1268,7 @@ class GoogleDriveBackupService implements BackupStorageAdapter {
                 } catch (_) {}
               }
               _lastAccessToken = null;
+              _verifiedAccessToken = null;
 
               if (isNonInteractive || !promptUserForScope) {
                 // In non-interactive mode or when scope prompting is disabled, attempt silent token refresh without invoking interactive consent UI
@@ -1142,5 +1458,232 @@ class GoogleDriveBackupService implements BackupStorageAdapter {
     final mm = u.minute.toString().padLeft(2, '0');
     final ss = u.second.toString().padLeft(2, '0');
     return '${y}${m}${d}_${hh}${mm}${ss}';
+  }
+}
+
+/// Account-pinned Android authorization client using google_sign_in_android's
+/// Pigeon channel directly so background/cold-start Drive authorization ALWAYS
+/// binds [PlatformAuthorizationRequest.accountEmail] to the active user's email
+/// instead of falling back to GoogleSignIn.instance's unscoped client.
+class _AndroidAccountPinnedAuthorizationClient
+    implements GoogleSignInAuthorizationClient {
+  static const String _authorizeChannelName =
+      'dev.flutter.pigeon.google_sign_in_android.GoogleSignInApi.authorize';
+  static const String _clearTokenChannelName =
+      'dev.flutter.pigeon.google_sign_in_android.GoogleSignInApi.clearAuthorizationToken';
+
+  static const StandardMessageCodec _codec = _GoogleSignInAndroidPigeonCodec();
+
+  final String accountEmail;
+  final BinaryMessenger? _binaryMessenger;
+
+  const _AndroidAccountPinnedAuthorizationClient({
+    required this.accountEmail,
+    BinaryMessenger? binaryMessenger,
+  }) : _binaryMessenger = binaryMessenger;
+
+  @override
+  Future<GoogleSignInClientAuthorization?> authorizationForScopes(
+    List<String> scopes,
+  ) {
+    return _authorize(scopes, promptIfUnauthorized: false);
+  }
+
+  @override
+  Future<GoogleSignInClientAuthorization> authorizeScopes(
+    List<String> scopes,
+  ) async {
+    final result = await _authorize(scopes, promptIfUnauthorized: true);
+    if (result == null) {
+      throw const GoogleSignInException(
+        code: GoogleSignInExceptionCode.unknownError,
+        description: 'Platform returned null unexpectedly.',
+      );
+    }
+    return result;
+  }
+
+  @override
+  Future<Map<String, String>?> authorizationHeaders(
+    List<String> scopes, {
+    bool promptIfNecessary = false,
+  }) async {
+    final authz = await authorizationForScopes(scopes) ??
+        (promptIfNecessary ? await authorizeScopes(scopes) : null);
+    if (authz == null) return null;
+    return <String, String>{
+      'Authorization': 'Bearer ${authz.accessToken}',
+      'X-Goog-AuthUser': '0',
+    };
+  }
+
+  @override
+  Future<GoogleSignInServerAuthorization?> authorizeServer(
+    List<String> scopes,
+  ) {
+    throw UnimplementedError(
+      'authorizeServer is not supported by _AndroidAccountPinnedAuthorizationClient',
+    );
+  }
+
+  @override
+  Future<void> clearAuthorizationToken({required String accessToken}) async {
+    final channel = BasicMessageChannel<Object?>(
+      _clearTokenChannelName,
+      _codec,
+      binaryMessenger: _binaryMessenger,
+    );
+    final reply = await channel.send(<Object?>[accessToken]) as List<Object?>?;
+    _extractReply(reply, _clearTokenChannelName, isNullValid: true);
+  }
+
+  Future<GoogleSignInClientAuthorization?> _authorize(
+    List<String> scopes, {
+    required bool promptIfUnauthorized,
+  }) async {
+    final channel = BasicMessageChannel<Object?>(
+      _authorizeChannelName,
+      _codec,
+      binaryMessenger: _binaryMessenger,
+    );
+    final reply = await channel.send(<Object?>[
+      _AndroidPlatformAuthorizationRequest(
+        scopes: scopes,
+        accountEmail: accountEmail,
+      ),
+      promptIfUnauthorized,
+    ]) as List<Object?>?;
+
+    final decoded =
+        _extractReply(reply, _authorizeChannelName, isNullValid: false);
+    if (decoded is _AndroidAuthorizeFailure) {
+      // AuthorizeFailureType.unauthorized (index 0) means prompting wasn't
+      // permitted and no silent authorization exists.
+      if (decoded.typeIndex == 0) {
+        return null;
+      }
+      final code = switch (decoded.typeIndex) {
+        2 => GoogleSignInExceptionCode.canceled,
+        4 => GoogleSignInExceptionCode.uiUnavailable,
+        _ => GoogleSignInExceptionCode.unknownError,
+      };
+      throw GoogleSignInException(
+        code: code,
+        description: decoded.message,
+        details: decoded.details,
+      );
+    }
+    if (decoded is _AndroidPlatformAuthorizationResult) {
+      final token = decoded.accessToken;
+      if (token == null || token.isEmpty) {
+        return null;
+      }
+      return GoogleSignInClientAuthorization(accessToken: token);
+    }
+    throw const GoogleSignInException(
+      code: GoogleSignInExceptionCode.unknownError,
+      description: 'Unexpected Pigeon response from GoogleSignInApi.authorize',
+    );
+  }
+
+  static Object? _extractReply(
+    List<Object?>? replyList,
+    String channelName, {
+    required bool isNullValid,
+  }) {
+    if (replyList == null) {
+      throw PlatformException(
+        code: 'channel-error',
+        message: 'Unable to establish connection on channel: "$channelName".',
+      );
+    }
+    if (replyList.length > 1) {
+      throw PlatformException(
+        code: replyList[0]! as String,
+        message: replyList[1] as String?,
+        details: replyList[2],
+      );
+    }
+    if (!isNullValid && replyList.isNotEmpty && replyList[0] == null) {
+      throw PlatformException(
+        code: 'null-error',
+        message: 'Host platform returned null value for non-null return value.',
+      );
+    }
+    return replyList.isEmpty ? null : replyList[0];
+  }
+}
+
+class _AndroidPlatformAuthorizationRequest {
+  final List<String> scopes;
+  final String accountEmail;
+
+  const _AndroidPlatformAuthorizationRequest({
+    required this.scopes,
+    required this.accountEmail,
+  });
+
+  List<Object?> encode() => <Object?>[
+        scopes,
+        null, // hostedDomain
+        accountEmail,
+        null, // serverClientIdForForcedRefreshToken
+      ];
+}
+
+class _AndroidAuthorizeFailure {
+  final int typeIndex;
+  final String? message;
+  final String? details;
+
+  const _AndroidAuthorizeFailure({
+    required this.typeIndex,
+    this.message,
+    this.details,
+  });
+}
+
+class _AndroidPlatformAuthorizationResult {
+  final String? accessToken;
+
+  const _AndroidPlatformAuthorizationResult({this.accessToken});
+}
+
+/// Wire-compatible subset of google_sign_in_android's Pigeon StandardMessageCodec
+/// (tag 130: AuthorizeFailureType, 131: PlatformAuthorizationRequest,
+///  138: AuthorizeFailure, 139: PlatformAuthorizationResult).
+class _GoogleSignInAndroidPigeonCodec extends StandardMessageCodec {
+  const _GoogleSignInAndroidPigeonCodec();
+
+  @override
+  void writeValue(WriteBuffer buffer, Object? value) {
+    if (value is _AndroidPlatformAuthorizationRequest) {
+      buffer.putUint8(131);
+      writeValue(buffer, value.encode());
+    } else {
+      super.writeValue(buffer, value);
+    }
+  }
+
+  @override
+  Object? readValueOfType(int type, ReadBuffer buffer) {
+    switch (type) {
+      case 130:
+        return readValue(buffer) as int?;
+      case 138:
+        final list = readValue(buffer)! as List<Object?>;
+        return _AndroidAuthorizeFailure(
+          typeIndex: (list[0] as int?) ?? 1,
+          message: list[1] as String?,
+          details: list[2] as String?,
+        );
+      case 139:
+        final list = readValue(buffer)! as List<Object?>;
+        return _AndroidPlatformAuthorizationResult(
+          accessToken: list[0] as String?,
+        );
+      default:
+        return super.readValueOfType(type, buffer);
+    }
   }
 }
