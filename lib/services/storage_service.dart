@@ -1,8 +1,10 @@
+import 'dart:convert';
 import 'dart:io';
 import 'package:path/path.dart';
 import 'package:path_provider/path_provider.dart';
 import 'backup/attachment_uri_resolver.dart';
 import 'database_service.dart';
+import 'vault_service.dart';
 
 class StorageService {
   static int _persistSequence = 0;
@@ -225,5 +227,132 @@ class StorageService {
       i++;
     }
     return '${size.toStringAsFixed(decimals)} ${suffixes[i]}';
+  }
+
+  static String _pathComparisonKey(String filePath) {
+    final normalized = normalize(filePath);
+    return Platform.isWindows ? normalized.toLowerCase() : normalized;
+  }
+
+  /// Extracts canonical file paths located inside `<docsDirPath>/images/`
+  /// referenced by [noteRows] via either JSON `attachments` or Markdown images.
+  static Future<Set<String>> extractManagedImagePathsFromNoteRows(
+    Iterable<Map<String, dynamic>> noteRows, {
+    Directory? customDocumentsDir,
+  }) async {
+    String docsDirPath;
+    if (customDocumentsDir != null) {
+      docsDirPath = customDocumentsDir.path;
+    } else {
+      try {
+        docsDirPath = (await getApplicationDocumentsDirectory()).path;
+      } catch (_) {
+        return <String>{};
+      }
+    }
+
+    final imagesDir = normalize(join(docsDirPath, 'images'));
+    final imagesDirKey = _pathComparisonKey(imagesDir);
+    final resultByKey = <String, String>{};
+
+    void recordIfManaged(String rawUri) {
+      final trimmed = rawUri.trim();
+      if (trimmed.isEmpty) return;
+
+      final parsed = AttachmentUriResolver.parse(trimmed);
+      if (parsed.isRemote || parsed.isFlutterAsset) return;
+
+      final candidates = <String>[
+        AttachmentUriResolver.resolveLocalPathSync(
+          trimmed,
+          docsDirPath: docsDirPath,
+        ),
+        if (parsed.needsDocsDir && parsed.filename.isNotEmpty)
+          ...AttachmentUriResolver.candidatePathsForAttachment(
+            docsDirPath,
+            parsed.filename,
+            includeDecodedCandidates: true,
+          ),
+      ];
+
+      for (final candidate in candidates) {
+        if (candidate.trim().isEmpty) continue;
+        final normalized = normalize(candidate);
+        final key = _pathComparisonKey(normalized);
+        final parentKey = _pathComparisonKey(dirname(normalized));
+        if (parentKey == imagesDirKey || isWithin(imagesDirKey, key)) {
+          resultByKey.putIfAbsent(key, () => normalized);
+        }
+      }
+    }
+
+    for (final row in noteRows) {
+      final rawContent = row['content'] as String? ?? '';
+      if (rawContent.isNotEmpty) {
+        var effectiveContent = rawContent;
+        final isLocked = (row['isLocked'] as int? ?? 0) == 1;
+        if (isLocked) {
+          try {
+            effectiveContent = await VaultService.instance.decryptText(rawContent);
+          } catch (_) {
+            effectiveContent = rawContent;
+          }
+        }
+        for (final match
+            in AttachmentUriResolver.findMarkdownImages(effectiveContent)) {
+          recordIfManaged(match.destination);
+        }
+      }
+
+      final rawAttachments = row['attachments'];
+      List<dynamic> decodedList = const [];
+      if (rawAttachments is String && rawAttachments.trim().isNotEmpty) {
+        try {
+          final decoded = jsonDecode(rawAttachments);
+          if (decoded is List) {
+            decodedList = decoded;
+          }
+        } catch (_) {}
+      } else if (rawAttachments is List) {
+        decodedList = rawAttachments;
+      }
+
+      for (final entry in decodedList) {
+        if (entry is Map) {
+          final pathStr = entry['path'] as String? ?? '';
+          if (pathStr.isNotEmpty) recordIfManaged(pathStr);
+          final urlStr = entry['url'] as String? ?? '';
+          if (urlStr.isNotEmpty) recordIfManaged(urlStr);
+        }
+      }
+    }
+
+    return resultByKey.values.toSet();
+  }
+
+  /// Deletes physical files in [candidatePaths] only when no entry in
+  /// [retainedPaths] still references them.
+  static Future<void> deleteUnreferencedAttachmentFiles({
+    required Set<String> candidatePaths,
+    required Set<String> retainedPaths,
+  }) async {
+    if (candidatePaths.isEmpty) return;
+    final retainedKeys = retainedPaths.map(_pathComparisonKey).toSet();
+    final seenKeys = <String>{};
+
+    for (final candidate in candidatePaths) {
+      final key = _pathComparisonKey(candidate);
+      if (!seenKeys.add(key)) continue;
+      if (retainedKeys.contains(key)) continue;
+
+      try {
+        final file = File(candidate);
+        if (await file.exists()) {
+          await file.delete();
+        }
+      } catch (_) {
+        // Non-fatal: continue cleaning remaining unreferenced files.
+      }
+    }
   }
 }

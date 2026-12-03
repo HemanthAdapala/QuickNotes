@@ -38,6 +38,8 @@ import 'appearance_screen.dart';
 import 'widgets_screen.dart';
 import '../../premium/premium.dart';
 import '../../providers/settings_provider.dart';
+import '../../repositories/user_repository.dart';
+import '../../services/session_manager.dart';
 import 'developer/premium_test_mode_screen.dart';
 
 class SettingsScreen extends StatefulWidget {
@@ -61,6 +63,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
   String _username = 'Guest';
   String _email = 'Not connected';
   String? _imagePath;
+  String? _photoUrl;
+  bool _isOffline = true;
   bool _avatarFileExists = false;
   bool _isMoreOptionsOpen = false;
 
@@ -72,13 +76,28 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   Future<void> _loadUserData() async {
     final prefs = await SharedPreferences.getInstance();
-    final name = prefs.getString('profile_full_name') ??
+    final sessionManager = SessionManager();
+    await sessionManager.init();
+
+    final currentUser = UserRepository().currentUser ??
+        (sessionManager.activeUserId != null
+            ? await UserRepository().getUserById(sessionManager.activeUserId!)
+            : null);
+
+    final isOffline = sessionManager.isLoggedIn
+        ? sessionManager.isOffline
+        : (currentUser?.isOffline ?? true);
+
+    final name = currentUser?.displayName ??
+        prefs.getString('profile_full_name') ??
         prefs.getString('profile_username');
-    final uname = prefs.getString('profile_username');
-    final mail =
-        prefs.getString('profile_email') ?? prefs.getString('user_email');
+    final uname = currentUser?.displayName ?? prefs.getString('profile_username');
+    final mail = (!isOffline ? currentUser?.email : null) ??
+        prefs.getString('profile_email') ??
+        prefs.getString('user_email');
     final imgPath = prefs.getString('profile_avatar_path') ??
         prefs.getString('profile_image_path');
+    final photoUrl = !isOffline ? currentUser?.photoUrl : null;
 
     bool fileExists = false;
     if (imgPath != null && !imgPath.startsWith('assets/')) {
@@ -87,15 +106,20 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
     if (mounted) {
       setState(() {
-        if (name != null && name.trim().isNotEmpty) {
-          _fullName = name.trim();
-        }
-        if (uname != null && uname.trim().isNotEmpty) {
-          _username = uname.trim().replaceAll('@', '');
-        }
-        if (mail != null) {
-          _email = mail.trim();
-        }
+        _isOffline = isOffline;
+        _photoUrl = photoUrl;
+        _fullName = (name != null && name.trim().isNotEmpty)
+            ? name.trim()
+            : (isOffline ? 'Guest' : 'QuickNotes User');
+        _username = (uname != null && uname.trim().isNotEmpty)
+            ? uname.trim().replaceAll('@', '')
+            : _fullName;
+        _email = (mail != null &&
+                mail.trim().isNotEmpty &&
+                mail.trim() != 'offline@local.quicknotes' &&
+                mail.trim() != 'Not connected')
+            ? mail.trim()
+            : '';
         _imagePath = imgPath;
         _avatarFileExists = fileExists;
       });
@@ -157,6 +181,19 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   Widget _buildAvatarWidget() {
+    if (!_isOffline && _photoUrl != null && _photoUrl!.isNotEmpty) {
+      return Image.network(
+        _photoUrl!,
+        width: 90,
+        height: 90,
+        fit: BoxFit.cover,
+        errorBuilder: (_, __, ___) => _buildFallbackAvatarWidget(),
+      );
+    }
+    return _buildFallbackAvatarWidget();
+  }
+
+  Widget _buildFallbackAvatarWidget() {
     if (_imagePath != null && _imagePath!.startsWith('assets/')) {
       return Padding(
         padding: const EdgeInsets.all(6.0),
@@ -468,7 +505,11 @@ We do not sell, trade, or otherwise transfer your personally identifiable inform
                             ),
                             const SizedBox(height: 4),
                             Text(
-                              '@${_email.isNotEmpty ? _email : _username}',
+                              _isOffline
+                                  ? 'Offline Account'
+                                  : (_email.isNotEmpty
+                                      ? _email
+                                      : '@$_username'),
                               style: GoogleFonts.inter(
                                 color: secondaryTextColor,
                                 fontSize: 13,
@@ -516,12 +557,13 @@ We do not sell, trade, or otherwise transfer your personally identifiable inform
                                   fontSize: 15.0,
                                   textColor: primaryTextColor,
                                   chevronColor: chevronColor,
-                                  onTap: () {
-                                    Navigator.push(
+                                  onTap: () async {
+                                    await Navigator.push(
                                       context,
                                       buildPageRoute(
                                           const AccountSettingsScreen()),
                                     );
+                                    _loadUserData();
                                   },
                                 ),
                                 GroupedTile.navigation(

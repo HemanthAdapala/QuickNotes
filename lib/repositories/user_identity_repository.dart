@@ -6,6 +6,21 @@ import '../models/user_identity.dart';
 import '../models/user_profile.dart';
 import '../services/database_service.dart';
 
+/// Snapshot captured atomically during transactional account deletion so
+/// caller cleanup can remove recovery status and unreferenced attachments
+/// without retaining orphaned SQLite rows.
+class PurgedAccountSnapshot {
+  final List<String> providerUserIds;
+  final List<Map<String, dynamic>> deletedUserNoteRows;
+  final List<Map<String, dynamic>> remainingOtherNoteRows;
+
+  const PurgedAccountSnapshot({
+    this.providerUserIds = const [],
+    this.deletedUserNoteRows = const [],
+    this.remainingOtherNoteRows = const [],
+  });
+}
+
 abstract class UserIdentityRepository {
   Future<UserIdentity?> findIdentity(String provider, String providerUserId);
   Future<UserIdentity?> findIdentityForUser(String userId, String provider);
@@ -26,6 +41,7 @@ abstract class UserIdentityRepository {
     String? displayName,
     String? photoUrl,
   });
+  Future<PurgedAccountSnapshot> purgeUserAccountData(String userId);
 }
 
 class SqliteUserIdentityRepository implements UserIdentityRepository {
@@ -371,5 +387,77 @@ class SqliteUserIdentityRepository implements UserIdentityRepository {
         'Failed to link Google identity: ${e.toString()}',
       );
     }
+  }
+
+  @override
+  Future<PurgedAccountSnapshot> purgeUserAccountData(String userId) async {
+    return await _dbService.runInTransaction((txn) async {
+      final identityMaps = await txn.query(
+        'user_identities',
+        columns: ['providerUserId'],
+        where: 'userId = ?',
+        whereArgs: [userId],
+      );
+      final providerUserIds = identityMaps
+          .map((row) => row['providerUserId'] as String? ?? '')
+          .where((id) => id.isNotEmpty)
+          .toList();
+
+      final deletedUserNoteRows = await txn.query(
+        'notes',
+        columns: ['content', 'attachments', 'isLocked'],
+        where: 'userId = ?',
+        whereArgs: [userId],
+      );
+
+      // Delete strictly scoped rows explicitly (SQLite foreign keys are not
+      // globally enabled via PRAGMA foreign_keys = ON).
+      await txn.delete(
+        'sync_outbox',
+        where: 'userId = ?',
+        whereArgs: [userId],
+      );
+      await txn.delete(
+        'notes',
+        where: 'userId = ?',
+        whereArgs: [userId],
+      );
+      await txn.delete(
+        'folders',
+        where: 'userId = ?',
+        whereArgs: [userId],
+      );
+      await txn.delete(
+        'tasks',
+        where: 'userId = ?',
+        whereArgs: [userId],
+      );
+      await txn.delete(
+        'user_profiles',
+        where: 'userId = ?',
+        whereArgs: [userId],
+      );
+      await txn.delete(
+        'user_identities',
+        where: 'userId = ?',
+        whereArgs: [userId],
+      );
+      await txn.delete(
+        'users',
+        where: 'id = ?',
+        whereArgs: [userId],
+      );
+
+      final remainingOtherNoteRows = await txn.query(
+        'notes',
+        columns: ['content', 'attachments', 'isLocked'],
+      );
+
+      return PurgedAccountSnapshot(
+        providerUserIds: providerUserIds,
+        deletedUserNoteRows: deletedUserNoteRows,
+        remainingOtherNoteRows: remainingOtherNoteRows,
+      );
+    });
   }
 }

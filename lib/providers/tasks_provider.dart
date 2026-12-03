@@ -10,6 +10,7 @@ import '../models/recurrence_rule.dart';
 import '../models/task_engine_state.dart';
 import '../services/task_engine.dart';
 import '../repositories/tasks_repository.dart';
+import '../services/session_manager.dart';
 import '../services/widget_data_adapter.dart';
 import '../services/recurrence_calculator.dart';
 
@@ -28,6 +29,10 @@ class TasksProvider with ChangeNotifier, WidgetsBindingObserver {
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
+      final sessionManager = SessionManager();
+      if (sessionManager.isInitialized && !sessionManager.isLoggedIn) {
+        return;
+      }
       refresh();
     }
   }
@@ -39,9 +44,28 @@ class TasksProvider with ChangeNotifier, WidgetsBindingObserver {
     notifyListeners();
   }
 
-  void clearLocalState() {
+  /// Cancels all scheduled task reminder alarms for the active user prior to
+  /// clearing state on account switch or sign-out.
+  Future<void> cancelAllScheduledReminders() async {
+    for (final task in List<TaskItem>.from(_engine.tasks)) {
+      try {
+        await _engine.scheduler.cancelReminder(task.notificationId);
+      } catch (_) {}
+    }
+  }
+
+  /// Clears all user-scoped task state, resets [_initFuture] so the next
+  /// session re-initializes from SQLite cleanly, and clears widget snapshots.
+  Future<void> clearLocalState() async {
+    await _eventSubscription?.cancel();
+    _eventSubscription = null;
+    _initFuture = null;
+    _isLoading = false;
+    _highlightedTaskId = null;
     _engine.clearLocalState();
-    WidgetDataAdapter.instance.clearSnapshot();
+    await WidgetDataAdapter.instance
+        .clearSnapshot()
+        .timeout(const Duration(milliseconds: 500), onTimeout: () => false);
     notifyListeners();
   }
 
@@ -79,6 +103,7 @@ class TasksProvider with ChangeNotifier, WidgetsBindingObserver {
 
     try {
       await _engine.initialize();
+      await _eventSubscription?.cancel();
       _eventSubscription = _engine.eventStream.listen((_) {
         _updateWidgetData();
         notifyListeners();

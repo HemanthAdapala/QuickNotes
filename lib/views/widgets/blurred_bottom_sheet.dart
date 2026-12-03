@@ -8,17 +8,19 @@ import '../../core/motion/motion_constants.dart';
 /// backdrop dimming, and blur filter synchronized.
 class BlurredBottomSheetRoute<T> extends PopupRoute<T> {
   final Widget child;
+  final bool _barrierDismissible;
 
   BlurredBottomSheetRoute({
     required this.child,
+    bool barrierDismissible = true,
     super.settings,
-  });
+  }) : _barrierDismissible = barrierDismissible;
 
   @override
   Color? get barrierColor => const Color(0xFF333333).withValues(alpha: 0.20);
 
   @override
-  bool get barrierDismissible => true;
+  bool get barrierDismissible => _barrierDismissible;
 
   @override
   String? get barrierLabel => 'Dismiss';
@@ -97,8 +99,12 @@ class BlurredBottomSheetRoute<T> extends PopupRoute<T> {
 Future<T?> showBlurredBottomSheet<T>({
   required BuildContext context,
   required Widget child,
+  bool barrierDismissible = true,
 }) {
   return Navigator.of(context).push<T>(
-    BlurredBottomSheetRoute<T>(child: child),
+    BlurredBottomSheetRoute<T>(
+      child: child,
+      barrierDismissible: barrierDismissible,
+    ),
   );
 }

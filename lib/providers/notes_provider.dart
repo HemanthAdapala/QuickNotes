@@ -39,7 +39,34 @@ class NotesProvider with ChangeNotifier {
   bool get isPageLoading => _isPageLoading;
   List<NoteSummary> get notesSummary => _notesSummary;
 
-  void clearLocalState() {
+  /// Cancels all OS-scheduled note reminders belonging to the currently loaded
+  /// user before clearing state during an account switch or sign-out.
+  Future<void> cancelAllScheduledReminders() async {
+    try {
+      if (kIsWeb ||
+          Platform.isWindows ||
+          Platform.isLinux ||
+          Platform.isMacOS) {
+        return;
+      }
+      if (Platform.environment.containsKey('FLUTTER_TEST')) {
+        return;
+      }
+    } catch (_) {
+      return;
+    }
+    for (final note in List<Note>.from(_notes)) {
+      if (note.reminderTime != null) {
+        await _cancelReminder(note.id);
+      }
+    }
+  }
+
+  /// Clears all user-scoped in-memory notes, folders, caches, filters,
+  /// search debouncers, vault unlock state, and native widget snapshots.
+  Future<void> clearLocalState() async {
+    _searchDebouncer?.cancel();
+    _searchDebouncer = null;
     _notes.clear();
     _trashNotes.clear();
     _folders.clear();
@@ -47,8 +74,20 @@ class NotesProvider with ChangeNotifier {
     _notesSummary.clear();
     _currentPage = 0;
     _hasMoreNotes = true;
+    _isPageLoading = false;
+    _isLoading = false;
     _selectedFolderId = null;
-    WidgetDataAdapter.instance.clearSnapshot();
+    _searchQuery = "";
+    _currentSort = SortOption.newest;
+    _currentView = NotesViewType.feed;
+    _selectedCategory = "All";
+    _selectedTag = "";
+    _isVaultUnlocked = false;
+    _isZenModeEnabled = false;
+    _selectedBgIndex = 0;
+    await WidgetDataAdapter.instance
+        .clearSnapshot()
+        .timeout(const Duration(milliseconds: 500), onTimeout: () => false);
     notifyListeners();
   }
 
