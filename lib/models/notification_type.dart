@@ -13,12 +13,17 @@ enum NotificationType {
   }
 
   static NotificationType fromString(String? val) {
+    return tryFromString(val) ?? NotificationType.task;
+  }
+
+  /// Strict parser that returns `null` for unsupported type strings.
+  static NotificationType? tryFromString(String? val) {
     if (val == null) return NotificationType.task;
     return switch (val.toLowerCase()) {
       'task' => NotificationType.task,
       'note' => NotificationType.note,
       'calendar' => NotificationType.calendar,
-      _ => NotificationType.task,
+      _ => null,
     };
   }
 }
