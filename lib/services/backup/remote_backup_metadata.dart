@@ -21,6 +21,7 @@ class RemoteBackupMetadata {
   final String providerUserIdHash;
   final String sha256Checksum;
   final String? backupType;
+  final bool requiresOfflineOverride;
 
   const RemoteBackupMetadata({
     required this.remoteFileId,
@@ -39,7 +40,33 @@ class RemoteBackupMetadata {
     required this.providerUserIdHash,
     required this.sha256Checksum,
     this.backupType,
+    this.requiresOfflineOverride = false,
   });
+
+  RemoteBackupMetadata copyWith({
+    bool? requiresOfflineOverride,
+  }) {
+    return RemoteBackupMetadata(
+      remoteFileId: remoteFileId,
+      fileName: fileName,
+      fileSizeBytes: fileSizeBytes,
+      createdAt: createdAt,
+      modifiedAt: modifiedAt,
+      backupId: backupId,
+      formatVersion: formatVersion,
+      databaseSchemaVersion: databaseSchemaVersion,
+      appVersion: appVersion,
+      noteCount: noteCount,
+      folderCount: folderCount,
+      taskCount: taskCount,
+      attachmentCount: attachmentCount,
+      providerUserIdHash: providerUserIdHash,
+      sha256Checksum: sha256Checksum,
+      backupType: backupType,
+      requiresOfflineOverride:
+          requiresOfflineOverride ?? this.requiresOfflineOverride,
+    );
+  }
 
   /// Whether this remote backup was created as an automated snapshot.
   bool get isAutomatic => backupType == 'automatic';
@@ -62,6 +89,7 @@ class RemoteBackupMetadata {
       'sha256Checksum': sha256Checksum,
       'taskCount': taskCount,
       if (backupType != null) 'backupType': backupType,
+      if (requiresOfflineOverride) 'requiresOfflineOverride': true,
     };
   }
 
@@ -85,6 +113,7 @@ class RemoteBackupMetadata {
       providerUserIdHash: map['providerUserIdHash'] as String,
       sha256Checksum: map['sha256Checksum'] as String,
       backupType: map['backupType'] as String?,
+      requiresOfflineOverride: map['requiresOfflineOverride'] as bool? ?? false,
     );
   }
 

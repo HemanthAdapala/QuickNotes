@@ -86,9 +86,11 @@ class MockFirstRunRecoveryController extends FirstRunRecoveryController {
   });
 
   @override
-  Future<bool> restoreRecommendedBackup() async {
+  Future<bool> restoreRecommendedBackup({bool forceOfflineOverride = false}) async {
     restoreCalls++;
-    return super.restoreRecommendedBackup();
+    return super.restoreRecommendedBackup(
+      forceOfflineOverride: forceOfflineOverride,
+    );
   }
 
   @override

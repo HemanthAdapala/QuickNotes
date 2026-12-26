@@ -1,16 +1,23 @@
+import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
 
 import '../models/auto_backup_config.dart';
 import '../models/auto_backup_frequency.dart';
 import '../models/session_type.dart';
 import '../repositories/auto_backup_settings_repository.dart';
+import '../services/backup/attachment_uri_resolver.dart';
 import '../services/backup/auto_backup_scheduler.dart';
 import '../services/backup/backup_engine.dart';
+import '../services/backup/backup_format.dart';
+import '../services/backup/backup_integrity.dart';
 import '../services/backup/backup_operation_lock.dart';
 import '../services/backup/backup_result.dart';
+import '../services/backup/backup_serializer.dart';
 import '../services/backup/backup_storage_adapter.dart';
+import '../services/backup/backup_validation_result.dart';
 import '../services/backup/backup_validator.dart';
 import '../services/backup/drive_storage_exception.dart';
 import '../services/backup/google_drive_backup_service.dart';
@@ -57,6 +64,8 @@ class BackupRestoreController extends ChangeNotifier {
   String? _currentRestoreStage;
   AutoBackupConfig? _autoBackupConfig;
   bool _isDriveAuthorized = false;
+  final Future<void> Function()? _onRestoreCompleted;
+  final Future<void> Function()? _onRollbackCompleted;
 
   BackupRestoreController({
     required BackupEngine backupEngine,
@@ -66,6 +75,8 @@ class BackupRestoreController extends ChangeNotifier {
     BackupOperationLock? backupLock,
     AutoBackupSettingsRepository? autoBackupSettingsRepository,
     AutoBackupScheduler? autoBackupScheduler,
+    Future<void> Function()? onRestoreCompleted,
+    Future<void> Function()? onRollbackCompleted,
   })  : _backupEngine = backupEngine,
         _restoreEngine = restoreEngine,
         _storageAdapter = storageAdapter,
@@ -75,7 +86,9 @@ class BackupRestoreController extends ChangeNotifier {
             autoBackupSettingsRepository ?? AutoBackupSettingsRepository(),
         _autoBackupScheduler = autoBackupScheduler ??
             AutoBackupScheduler(
-                sessionManager: sessionManager ?? SessionManager());
+                sessionManager: sessionManager ?? SessionManager()),
+        _onRestoreCompleted = onRestoreCompleted,
+        _onRollbackCompleted = onRollbackCompleted;
 
   // ── Getters ──────────────────────────────────────────────────────────────
   BackupOperationState get operationState => _operationState;
@@ -120,9 +133,12 @@ class BackupRestoreController extends ChangeNotifier {
       final activeId = userId.trim();
 
       final db = await DatabaseService.instance.database;
-      final notesRes = await db.rawQuery(
-          'SELECT COUNT(*) as cnt FROM notes WHERE userId = ? AND (isDeleted IS NULL OR isDeleted = 0)',
-          [activeId]);
+      final noteRows = await db.query(
+        'notes',
+        columns: ['content', 'attachments', 'isLocked'],
+        where: 'userId = ? AND (isDeleted IS NULL OR isDeleted = 0)',
+        whereArgs: [activeId],
+      );
       final foldersRes = await db.rawQuery(
           'SELECT COUNT(*) as cnt FROM folders WHERE userId = ? AND (isDeleted IS NULL OR isDeleted = 0)',
           [activeId]);
@@ -130,19 +146,95 @@ class BackupRestoreController extends ChangeNotifier {
           'SELECT COUNT(*) as cnt FROM tasks WHERE userId = ? AND (isDeleted IS NULL OR isDeleted = 0)',
           [activeId]);
 
-      final nCnt = (notesRes.first['cnt'] as num?)?.toInt() ?? 0;
+      final nCnt = noteRows.length;
       final fCnt = (foldersRes.first['cnt'] as num?)?.toInt() ?? 0;
       final tCnt = (tasksRes.first['cnt'] as num?)?.toInt() ?? 0;
+      final aCnt = await _countUniqueNoteAttachments(noteRows);
 
       return {
         'notes': nCnt,
         'folders': fCnt,
         'tasks': tCnt,
-        'attachments': 0,
+        'attachments': aCnt,
       };
     } catch (_) {
       return {'notes': 0, 'folders': 0, 'tasks': 0, 'attachments': 0};
     }
+  }
+
+  /// Counts unique normalized local attachment references across active-user
+  /// non-deleted notes, following `BackupEngine` discovery and deduplication rules.
+  Future<int> _countUniqueNoteAttachments(
+      List<Map<String, Object?>> noteRows) async {
+    String? docsDirPath =
+        AttachmentUriResolver.cachedDocsDirPath ?? _lastCustomDocumentsDir?.path;
+    if (docsDirPath == null) {
+      try {
+        docsDirPath = (await getApplicationDocumentsDirectory()).path;
+      } catch (_) {
+        docsDirPath = null;
+      }
+    }
+
+    final uniqueAttachments = <String>{};
+
+    void collectRef(String? rawUri) {
+      if (rawUri == null) return;
+      final trimmed = rawUri.trim();
+      if (trimmed.isEmpty) return;
+
+      final norm = BackupSerializer.normalizeAttachmentUri(
+        trimmed,
+        docsDirPath: docsDirPath,
+      );
+      if (!norm.startsWith(BackupFormat.attachmentSchemePrefix)) return;
+
+      final baseFilename =
+          norm.substring(BackupFormat.attachmentSchemePrefix.length);
+      if (baseFilename.isEmpty) return;
+
+      uniqueAttachments.add(baseFilename.toLowerCase());
+    }
+
+    for (final row in noteRows) {
+      final isLocked = row['isLocked'] == true || row['isLocked'] == 1;
+      if (!isLocked) {
+        final content = (row['content'] as String?) ?? '';
+        if (content.isNotEmpty) {
+          for (final img in AttachmentUriResolver.findMarkdownImages(content)) {
+            collectRef(img.destination);
+          }
+        }
+      }
+
+      final rawAtt = row['attachments'];
+      if (rawAtt is String && rawAtt.trim().isNotEmpty) {
+        try {
+          final decoded = jsonDecode(rawAtt);
+          if (decoded is List) {
+            for (final item in decoded) {
+              if (item is Map) {
+                final attMap = Map<String, dynamic>.from(item);
+                final pathStr = attMap['path'] as String? ??
+                    attMap['url'] as String? ??
+                    '';
+                if (pathStr.isNotEmpty) {
+                  collectRef(pathStr);
+                }
+                final urlStr = attMap['url'] as String? ?? '';
+                if (urlStr.isNotEmpty && urlStr != pathStr) {
+                  collectRef(urlStr);
+                }
+              }
+            }
+          }
+        } catch (_) {
+          // Malformed attachment JSON on a single note must not break counting.
+        }
+      }
+    }
+
+    return uniqueAttachments.length;
   }
 
   // ── Concurrency Protection Helper ─────────────────────────────────────────
@@ -533,6 +625,7 @@ class BackupRestoreController extends ChangeNotifier {
       return null;
     }
 
+    RestoreResult? completedResult;
     try {
       if (!_startOperation(BackupOperationState.restoring)) return null;
 
@@ -546,6 +639,7 @@ class BackupRestoreController extends ChangeNotifier {
           forceOfflineOverride: forceOfflineOverride,
         );
 
+        completedResult = result;
         _lastRestoreResult = result;
         if (result.success) {
           _applyRestoreSuccessMessages(result, isCloud: false);
@@ -565,7 +659,22 @@ class BackupRestoreController extends ChangeNotifier {
         _finishOperation();
       }
     } finally {
-      await _backupLock.release();
+      try {
+        if (completedResult?.success == true) {
+          await _backupLock.runWithRestoreCompletionCallback(() async {
+            await _onRestoreCompleted?.call();
+          });
+        } else if (completedResult?.rolledBack == true ||
+            completedResult?.error?.type == RestoreErrorType.rollbackFailed) {
+          try {
+            await _backupLock.runWithRestoreCompletionCallback(() async {
+              await _onRollbackCompleted?.call();
+            });
+          } catch (_) {}
+        }
+      } finally {
+        await _backupLock.release();
+      }
     }
   }
 
@@ -586,8 +695,38 @@ class BackupRestoreController extends ChangeNotifier {
     try {
       final zipBytes = file.readAsBytesSync();
       final archiveInput = BackupArchiveInput.fromZipBytes(zipBytes);
-      final validationResult =
-          await BackupValidator.validate(archiveInput: archiveInput);
+      String? expectedProviderUserIdHash;
+      String? legacyExpectedProviderUserIdHash;
+      String? expectedProvider;
+      final activeUserId = _sessionManager.activeUserId;
+      if (activeUserId != null && activeUserId.isNotEmpty) {
+        expectedProvider =
+            _sessionManager.activeSessionType == SessionType.google
+                ? 'google'
+                : 'offline';
+        final db = await DatabaseService.instance.database;
+        final identityMaps = await db.query(
+          'user_identities',
+          where: 'userId = ?',
+          whereArgs: [activeUserId],
+          limit: 1,
+        );
+        if (identityMaps.isNotEmpty) {
+          final pUserId = identityMaps.first['providerUserId'] as String? ?? '';
+          expectedProvider =
+              identityMaps.first['provider'] as String? ?? expectedProvider;
+          expectedProviderUserIdHash = BackupIntegrity.sha256String(pUserId);
+          legacyExpectedProviderUserIdHash =
+              BackupIntegrity.legacyPreP04Sha256String(pUserId);
+        }
+      }
+
+      final validationResult = await BackupValidator.validate(
+        archiveInput: archiveInput,
+        expectedProviderUserIdHash: expectedProviderUserIdHash,
+        legacyExpectedProviderUserIdHash: legacyExpectedProviderUserIdHash,
+        expectedProvider: expectedProvider,
+      );
 
       if (!validationResult.isValid || validationResult.manifest == null) {
         final firstError = validationResult.errors.isNotEmpty
@@ -615,6 +754,8 @@ class BackupRestoreController extends ChangeNotifier {
         attachmentCount: manifest.contents.attachments,
         providerUserIdHash: manifest.identity.providerUserIdHash,
         sha256Checksum: '',
+        requiresOfflineOverride: validationResult.identityStatus ==
+            BackupIdentityStatus.offlineOverrideNeeded,
       );
     } catch (_) {
       _errorMessage =
@@ -661,6 +802,7 @@ class BackupRestoreController extends ChangeNotifier {
       return null;
     }
 
+    RestoreResult? completedResult;
     try {
       if (!_startOperation(BackupOperationState.restoring)) return null;
 
@@ -686,6 +828,7 @@ class BackupRestoreController extends ChangeNotifier {
           forceOfflineOverride: forceOfflineOverride,
         );
 
+        completedResult = result;
         _lastRestoreResult = result;
         if (result.success) {
           await _markSessionEstablishedIfActiveUser();
@@ -710,7 +853,22 @@ class BackupRestoreController extends ChangeNotifier {
         _finishOperation();
       }
     } finally {
-      await _backupLock.release();
+      try {
+        if (completedResult?.success == true) {
+          await _backupLock.runWithRestoreCompletionCallback(() async {
+            await _onRestoreCompleted?.call();
+          });
+        } else if (completedResult?.rolledBack == true ||
+            completedResult?.error?.type == RestoreErrorType.rollbackFailed) {
+          try {
+            await _backupLock.runWithRestoreCompletionCallback(() async {
+              await _onRollbackCompleted?.call();
+            });
+          } catch (_) {}
+        }
+      } finally {
+        await _backupLock.release();
+      }
     }
   }
 
@@ -820,6 +978,10 @@ class BackupRestoreController extends ChangeNotifier {
     if (result.error == null) return 'Restore failed.';
     switch (result.error!.type) {
       case RestoreErrorType.identityMismatch:
+        if (result.validationResult?.identityStatus ==
+            BackupIdentityStatus.offlineOverrideNeeded) {
+          return 'This backup was created with an offline account and requires explicit confirmation to restore into your current account.';
+        }
         return 'Backup identity does not match your current Google account.';
       case RestoreErrorType.validationFailed:
       case RestoreErrorType.unsupportedSchema:
@@ -837,6 +999,8 @@ class BackupRestoreController extends ChangeNotifier {
         return 'Failed to commit attachment files. Database restored cleanly.';
       case RestoreErrorType.verificationFailed:
         return 'Post-restore verification failed. Database and attachments were rolled back to safety snapshot.';
+      case RestoreErrorType.rollbackFailed:
+        return 'Post-restore verification failed and rollback to safety snapshot also failed. A safety snapshot remains saved on device.';
       case RestoreErrorType.cleanupFailed:
         return 'Restore completed, but temporary files could not be cleaned up.';
     }

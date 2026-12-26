@@ -16,6 +16,7 @@ import '../../models/session_type.dart';
 import '../../providers/notes_provider.dart';
 import '../../providers/tasks_provider.dart';
 import '../../services/backup/backup_engine.dart';
+import '../../services/backup/backup_validation_result.dart';
 import '../../services/backup/google_drive_backup_service.dart';
 import '../../services/backup/restore_engine.dart';
 import '../../services/session_manager.dart';
@@ -50,11 +51,29 @@ class _BackupRestoreScreenState extends State<BackupRestoreScreen> {
       _controller = widget.controller!;
     } else {
       _isLocalController = true;
+      NotesProvider? notesProvider;
+      TasksProvider? tasksProvider;
+      try {
+        notesProvider = Provider.of<NotesProvider>(context, listen: false);
+      } catch (_) {}
+      try {
+        tasksProvider = Provider.of<TasksProvider>(context, listen: false);
+      } catch (_) {}
       _controller = BackupRestoreController(
         backupEngine: BackupEngine(),
         restoreEngine: RestoreEngine(),
         storageAdapter: GoogleDriveBackupService(),
         sessionManager: SessionManager(),
+        onRestoreCompleted: () async {
+          await notesProvider?.loadFolders();
+          await notesProvider?.loadNotes();
+          await tasksProvider?.refresh();
+        },
+        onRollbackCompleted: () async {
+          await notesProvider?.loadFolders();
+          await notesProvider?.loadNotes();
+          await tasksProvider?.refresh();
+        },
       );
     }
     _controller.loadAutoBackupConfig();
@@ -1120,32 +1139,12 @@ class _BackupRestoreScreenState extends State<BackupRestoreScreen> {
                                                             mounted) {
                                                           await _controller
                                                               .restoreLocalBackup(
-                                                                  localFile:
-                                                                      candidateFile);
-                                                          if (_controller
-                                                                      .lastRestoreResult
-                                                                      ?.success ==
-                                                                  true &&
-                                                              mounted) {
-                                                            final notesProvider =
-                                                                Provider.of<
-                                                                        NotesProvider>(
-                                                                    context,
-                                                                    listen:
-                                                                        false);
-                                                            final tasksProvider =
-                                                                Provider.of<
-                                                                        TasksProvider>(
-                                                                    context,
-                                                                    listen:
-                                                                        false);
-                                                            await notesProvider
-                                                                .loadFolders();
-                                                            await notesProvider
-                                                                .loadNotes();
-                                                            await tasksProvider
-                                                                .refresh();
-                                                          }
+                                                            localFile:
+                                                                candidateFile,
+                                                            forceOfflineOverride:
+                                                                metadata
+                                                                    .requiresOfflineOverride,
+                                                          );
                                                         }
                                                       },
                                                 child: Container(
@@ -1238,37 +1237,49 @@ class _BackupRestoreScreenState extends State<BackupRestoreScreen> {
                                                               .createTempSync(
                                                                   'drive_restore_');
                                                           try {
-                                                            await _controller
-                                                                .downloadAndRestoreCloudBackup(
+                                                            var result =
+                                                                await _controller
+                                                                    .downloadAndRestoreCloudBackup(
                                                               remoteFileId:
                                                                   selectedBackup
                                                                       .remoteFileId,
                                                               tempDownloadDir:
                                                                   tempDir,
                                                             );
-                                                            if (_controller
-                                                                        .lastRestoreResult
-                                                                        ?.success ==
-                                                                    true &&
+                                                            if (result != null &&
+                                                                !result.success &&
+                                                                result.validationResult
+                                                                        ?.identityStatus ==
+                                                                    BackupIdentityStatus
+                                                                        .offlineOverrideNeeded &&
                                                                 mounted) {
-                                                              final notesProvider =
-                                                                  Provider.of<
-                                                                          NotesProvider>(
-                                                                      context,
-                                                                      listen:
-                                                                          false);
-                                                              final tasksProvider =
-                                                                  Provider.of<
-                                                                          TasksProvider>(
-                                                                      context,
-                                                                      listen:
-                                                                          false);
-                                                              await notesProvider
-                                                                  .loadFolders();
-                                                              await notesProvider
-                                                                  .loadNotes();
-                                                              await tasksProvider
-                                                                  .refresh();
+                                                              final overrideConfirmed =
+                                                                  await RestoreConfirmationDialog
+                                                                      .show(
+                                                                context,
+                                                                remoteBackup:
+                                                                    selectedBackup
+                                                                        .copyWith(
+                                                                  requiresOfflineOverride:
+                                                                      true,
+                                                                ),
+                                                                currentCounts:
+                                                                    currentCounts,
+                                                              );
+                                                              if (overrideConfirmed ==
+                                                                      true &&
+                                                                  mounted) {
+                                                                await _controller
+                                                                    .downloadAndRestoreCloudBackup(
+                                                                  remoteFileId:
+                                                                      selectedBackup
+                                                                          .remoteFileId,
+                                                                  tempDownloadDir:
+                                                                      tempDir,
+                                                                  forceOfflineOverride:
+                                                                      true,
+                                                                );
+                                                              }
                                                             }
                                                           } finally {
                                                             if (tempDir

@@ -63,7 +63,9 @@ class SplashController {
     // 1. Initialize local database and session manager in background
     final dbFuture = _databaseService.database;
     final sessionInitFuture = _sessionManager.init();
-    final appLockFuture = _secureStorage.read(key: 'app_lock_enabled');
+    final appLockFuture = _secureStorage
+        .read(key: 'app_lock_enabled')
+        .then<String?>((v) => v, onError: (_) => null);
 
     // Await core initializations
     await dbFuture;
@@ -83,6 +85,7 @@ class SplashController {
         break;
 
       case SessionState.noSession:
+      case SessionState.recoveryRequired:
         destination = SplashDestination.login;
         break;
 

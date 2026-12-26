@@ -16,6 +16,8 @@ import '../services/backup/auto_backup_scheduler.dart';
 import '../services/backup/backup_integrity.dart';
 import '../services/backup/backup_operation_lock.dart';
 import '../services/backup/google_drive_backup_service.dart';
+import '../services/note_notification_id_store.dart';
+import '../services/note_reminder_reconciler.dart';
 import '../services/notification_action_handler.dart';
 import '../services/recent_searches_service.dart';
 import '../services/recovery/first_run_recovery_detector.dart';
@@ -897,6 +899,13 @@ class AccountController extends ChangeNotifier {
         notesProvider: notesProvider,
         tasksProvider: tasksProvider,
       );
+      if (notesProvider == null) {
+        await NoteReminderReconciler(
+          noteIdStore: NoteNotificationIdStore(
+            customDocumentsDir: _customDocumentsDir,
+          ),
+        ).cancelAllForUser(targetUserId);
+      }
 
       // 3. Single user-scoped SQLite transaction across all owned tables.
       final purgedSnapshot =
@@ -926,6 +935,8 @@ class AccountController extends ChangeNotifier {
       // 5. Clear account-scoped persisted preferences and recovery state.
       await _autoBackupSettingsRepository.clearUserConfig(targetUserId);
       await _userRepository.clearDeletedUserCache(targetUserId);
+      await NoteNotificationIdStore(customDocumentsDir: _customDocumentsDir)
+          .deleteStoreForUser(targetUserId);
       final prefs = await SharedPreferences.getInstance();
       await prefs.remove('sync_cursor_$targetUserId');
       for (final providerUserId in capturedProviderIds) {
@@ -955,6 +966,10 @@ class AccountController extends ChangeNotifier {
     } catch (e) {
       // Fail closed: once deletion starts, never leave the app in deleted
       // account UI or keep SessionManager/providers/tokens pointing at it.
+      try {
+        await NoteNotificationIdStore(customDocumentsDir: _customDocumentsDir)
+            .deleteStoreForUser(targetUserId);
+      } catch (_) {}
       try {
         await _authService.signOut();
       } catch (_) {}
@@ -996,13 +1011,20 @@ class AccountController extends ChangeNotifier {
   }
 
   Future<AccountLinkResult> signInWithGoogle() async {
-    // STEP 1: Guard against concurrent operations (double-tap protection)
+    // STEP 1: Guard against concurrent operations (double-tap + backup/restore protection)
     if (isBusy) {
       return AccountLinkResult.cancelled();
     }
 
     _recoveryResult = null;
     _setState(AccountUiState.signingIn);
+
+    if (await _isBackupOrRestoreInProgress()) {
+      const busyErr =
+          'Cannot sign in while a backup or restore operation is in progress.';
+      _setState(AccountUiState.error, error: busyErr);
+      return AccountLinkResult.error(busyErr);
+    }
 
     try {
       // STEP 2: Call AuthenticationService.signInWithGoogle()
@@ -1031,37 +1053,63 @@ class AccountController extends ChangeNotifier {
         return AccountLinkResult.error(error);
       }
 
-      // STEP 4: Call UserIdentityService.linkGoogleIdentityToActiveUser
-      final linkResult =
-          await _userIdentityService.linkGoogleIdentityToActiveUser(
-        activeUserId: activeUserId,
-        googleId: authUser.id,
-        email: authUser.email,
-        displayName: authUser.displayName,
-        photoUrl: authUser.photoUrl,
+      final acquired = await _backupLock.acquire(
+        operation: 'account_sign_in',
+        userId: activeUserId,
+        allowInMemoryFallbackInTest:
+            !kIsWeb && Platform.environment.containsKey('FLUTTER_TEST'),
       );
+      if (!acquired) {
+        const busyErr =
+            'Cannot sign in while a backup or restore operation is in progress.';
+        _setState(AccountUiState.error, error: busyErr);
+        return AccountLinkResult.error(busyErr);
+      }
+
+      // STEP 4: Call UserIdentityService.linkGoogleIdentityToActiveUser
+      final IdentityLinkResult linkResult;
+      try {
+        linkResult =
+            await _userIdentityService.linkGoogleIdentityToActiveUser(
+          activeUserId: activeUserId,
+          googleId: authUser.id,
+          email: authUser.email,
+          displayName: authUser.displayName,
+          photoUrl: authUser.photoUrl,
+        );
+
+        switch (linkResult.status) {
+          case IdentityLinkStatus.linked:
+          case IdentityLinkStatus.alreadyLinked:
+            // 1. Keep canonical user ID unchanged (activeUserId)
+            // 2. Update authenticated session to Google (without persisting OAuth tokens)
+            await _sessionManager.saveSession(
+              userId: activeUserId,
+              sessionType: SessionType.google,
+            );
+
+            // 3. Hydrate UserRepository & legacy UI profile cache in-place
+            await _userRepository.hydrateActiveUser(
+              userId: activeUserId,
+              sessionType: SessionType.google,
+              emailHint: linkResult.profile?.email ?? authUser.email,
+              displayNameHint:
+                  linkResult.profile?.displayName ?? authUser.displayName,
+              photoUrlHint: linkResult.profile?.photoUrl ?? authUser.photoUrl,
+              profileHint: linkResult.profile,
+              querySqlite: linkResult.profile == null,
+            );
+            break;
+          default:
+            break;
+        }
+      } finally {
+        await _backupLock.release();
+      }
 
       switch (linkResult.status) {
         case IdentityLinkStatus.linked:
         case IdentityLinkStatus.alreadyLinked:
-          // 1. Keep canonical user ID unchanged (activeUserId)
-          // 2. Update authenticated session to Google (without persisting OAuth tokens)
-          await _sessionManager.saveSession(
-            userId: activeUserId,
-            sessionType: SessionType.google,
-          );
-
-          // 3. Hydrate UserRepository & legacy UI profile cache in-place
-          await _userRepository.hydrateActiveUser(
-            userId: activeUserId,
-            sessionType: SessionType.google,
-            emailHint: linkResult.profile?.email ?? authUser.email,
-            displayNameHint:
-                linkResult.profile?.displayName ?? authUser.displayName,
-            photoUrlHint: linkResult.profile?.photoUrl ?? authUser.photoUrl,
-            profileHint: linkResult.profile,
-            querySqlite: linkResult.profile == null,
-          );
 
           try {
             await _autoBackupScheduler.scheduleForUser(activeUserId);

@@ -89,7 +89,12 @@ class _PasscodeLockScreenState extends State<PasscodeLockScreen> {
   }
 
   Future<void> _verifyPin() async {
-    final isValid = await _vaultService.verifyPin(_enteredPin);
+    bool isValid = false;
+    try {
+      isValid = await _vaultService.verifyPin(_enteredPin);
+    } on VaultException {
+      isValid = false;
+    }
     if (isValid) {
       try {
         final provider = Provider.of<NotesProvider>(context, listen: false);

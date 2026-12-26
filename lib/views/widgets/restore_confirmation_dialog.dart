@@ -12,7 +12,7 @@ import 'tactile_button.dart';
 /// 2. METRIC COMPARISON: Compares current entity counts against backup entity counts.
 /// 3. SAFETY GUARANTEE: Explains that a pre-restore safety snapshot will be created.
 /// 4. QUICK NOTES UI LANGUAGE: Uses Inter typography, 28px rounded corners, and tactile buttons.
-class RestoreConfirmationDialog extends StatelessWidget {
+class RestoreConfirmationDialog extends StatefulWidget {
   final RemoteBackupMetadata remoteBackup;
   final Map<String, int> currentCounts;
 
@@ -38,7 +38,20 @@ class RestoreConfirmationDialog extends StatelessWidget {
   }
 
   @override
+  State<RestoreConfirmationDialog> createState() =>
+      _RestoreConfirmationDialogState();
+}
+
+class _RestoreConfirmationDialogState extends State<RestoreConfirmationDialog> {
+  bool _offlineOverrideConfirmed = false;
+
+  @override
   Widget build(BuildContext context) {
+    final remoteBackup = widget.remoteBackup;
+    final currentCounts = widget.currentCounts;
+    final requiresOfflineOverride = remoteBackup.requiresOfflineOverride;
+    final canConfirmRestore =
+        !requiresOfflineOverride || _offlineOverrideConfirmed;
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final dialogBg = isDark ? const Color(0xFF2C2C2C) : Colors.white;
     final secondaryTextColor = isDark ? const Color(0xFF8E8E93) : const Color(0xFF4B5563);
@@ -240,6 +253,56 @@ class RestoreConfirmationDialog extends StatelessWidget {
                   ],
                 ),
               ),
+              if (requiresOfflineOverride) ...[
+                const SizedBox(height: 12),
+                InkWell(
+                  onTap: () {
+                    setState(() {
+                      _offlineOverrideConfirmed = !_offlineOverrideConfirmed;
+                    });
+                  },
+                  borderRadius: BorderRadius.circular(14),
+                  child: Container(
+                    padding: const EdgeInsets.all(10.0),
+                    decoration: BoxDecoration(
+                      color: warningBadgeBg,
+                      borderRadius: BorderRadius.circular(14),
+                      border: Border.all(
+                          color: warningBadgeIconColor.withValues(alpha: 0.4)),
+                    ),
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        SizedBox(
+                          width: 22,
+                          height: 22,
+                          child: Checkbox(
+                            value: _offlineOverrideConfirmed,
+                            onChanged: (val) {
+                              setState(() {
+                                _offlineOverrideConfirmed = val ?? false;
+                              });
+                            },
+                            activeColor: warningBadgeIconColor,
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            'This backup was created with an offline account. Confirm restoring it into your current signed-in account (your account identity will not change).',
+                            style: GoogleFonts.inter(
+                              fontSize: 11,
+                              fontWeight: FontWeight.w600,
+                              color: warningTitleColor,
+                              height: 1.3,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ],
               const SizedBox(height: 20),
 
               // Action Buttons (Cancel / Restore Backup)
@@ -273,26 +336,33 @@ class RestoreConfirmationDialog extends StatelessWidget {
                   ),
                   const SizedBox(width: 12),
                   Expanded(
-                    child: TactileButton(
-                      onTap: () {
-                        HapticFeedback.mediumImpact();
-                        Navigator.of(context).pop(true);
-                      },
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(vertical: 12),
-                        decoration: BoxDecoration(
-                          color: isDark
-                              ? const Color(0xFFFF9500)
-                              : const Color(0xFFD97706),
-                          borderRadius: BorderRadius.circular(14),
-                        ),
-                        child: Center(
-                          child: Text(
-                            'Restore Backup',
-                            style: GoogleFonts.inter(
-                              fontSize: 13,
-                              fontWeight: FontWeight.w700,
-                              color: Colors.white,
+                    child: IgnorePointer(
+                      ignoring: !canConfirmRestore,
+                      child: TactileButton(
+                        onTap: canConfirmRestore
+                            ? () {
+                                HapticFeedback.mediumImpact();
+                                Navigator.of(context).pop(true);
+                              }
+                            : () {},
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(vertical: 12),
+                          decoration: BoxDecoration(
+                            color: (isDark
+                                    ? const Color(0xFFFF9500)
+                                    : const Color(0xFFD97706))
+                                .withValues(
+                                    alpha: canConfirmRestore ? 1.0 : 0.4),
+                            borderRadius: BorderRadius.circular(14),
+                          ),
+                          child: Center(
+                            child: Text(
+                              'Restore Backup',
+                              style: GoogleFonts.inter(
+                                fontSize: 13,
+                                fontWeight: FontWeight.w700,
+                                color: Colors.white,
+                              ),
                             ),
                           ),
                         ),

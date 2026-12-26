@@ -65,6 +65,7 @@ class BackupValidator {
     required BackupArchiveInput archiveInput,
     String? expectedProviderUserIdHash,
     String? legacyExpectedProviderUserIdHash,
+    String? expectedProvider,
     Set<String>? toleratedMissingAttachments,
   }) async {
     final errors = <BackupValidationError>[];
@@ -235,6 +236,9 @@ class BackupValidator {
                 'Backup identity does not match the active authenticated account',
           ));
         }
+      } else if (expectedProvider == 'offline' &&
+          manifest.identity.providerUserIdHash == acceptedIdentityHash) {
+        identityStatus = BackupIdentityStatus.match;
       } else {
         identityStatus = BackupIdentityStatus.offlineOverrideNeeded;
         warnings.add(const BackupValidationWarning(

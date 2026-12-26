@@ -12,6 +12,7 @@ enum RestoreErrorType {
   attachmentRestoreFailed,
   filesystemCommitFailed,
   verificationFailed,
+  rollbackFailed,
   cleanupFailed,
 }
 
@@ -45,6 +46,7 @@ class RestoreResult {
   final BackupValidationResult? validationResult;
   final String? safetySnapshotPath;
   final bool verificationPassed;
+  final bool rolledBack;
   final int lockedNoteCount;
   final int unrecoverableLockedNoteCount;
   final List<String> warnings;
@@ -62,6 +64,7 @@ class RestoreResult {
     this.validationResult,
     this.safetySnapshotPath,
     this.verificationPassed = false,
+    this.rolledBack = false,
     this.lockedNoteCount = 0,
     this.unrecoverableLockedNoteCount = 0,
     this.warnings = const [],
@@ -75,6 +78,7 @@ class RestoreResult {
     required RestoreError error,
     BackupValidationResult? validationResult,
     String? safetySnapshotPath,
+    bool rolledBack = false,
     List<String> warnings = const [],
   }) {
     return RestoreResult(
@@ -82,6 +86,7 @@ class RestoreResult {
       error: error,
       validationResult: validationResult,
       safetySnapshotPath: safetySnapshotPath,
+      rolledBack: rolledBack,
       warnings: warnings,
     );
   }

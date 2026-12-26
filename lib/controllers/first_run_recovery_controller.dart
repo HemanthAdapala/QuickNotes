@@ -3,6 +3,7 @@ import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
+import '../services/backup/backup_operation_lock.dart';
 import '../services/backup/backup_storage_adapter.dart';
 import '../services/backup/drive_storage_exception.dart';
 import '../services/backup/google_drive_backup_service.dart';
@@ -12,6 +13,7 @@ import '../services/backup/restore_result.dart';
 import '../services/recovery/first_run_recovery_state.dart';
 import '../services/recovery/local_data_detector.dart';
 import '../services/recovery/recovery_completion_store.dart';
+import '../services/session_manager.dart';
 
 /// FirstRunRecoveryUiState — UI operation lifecycle states for the First-Run Recovery flow.
 enum FirstRunRecoveryUiState {
@@ -38,8 +40,12 @@ class FirstRunRecoveryController extends ChangeNotifier {
   final RestoreEngine _restoreEngine;
   final BackupStorageAdapter _storageAdapter;
   final RecoveryCompletionStore _completionStore;
+  final BackupOperationLock _backupLock;
+  final SessionManager _sessionManager;
   final Directory? _customTempDir;
   final Directory? _customDocumentsDir;
+  final Future<void> Function()? _onRestoreCompleted;
+  final Future<void> Function()? _onRollbackCompleted;
 
   FirstRunRecoveryUiState _state = FirstRunRecoveryUiState.initial;
   String? _errorMessage;
@@ -51,14 +57,22 @@ class FirstRunRecoveryController extends ChangeNotifier {
     RestoreEngine? restoreEngine,
     BackupStorageAdapter? storageAdapter,
     RecoveryCompletionStore? completionStore,
+    BackupOperationLock? backupLock,
+    SessionManager? sessionManager,
     Directory? customTempDir,
     Directory? customDocumentsDir,
+    Future<void> Function()? onRestoreCompleted,
+    Future<void> Function()? onRollbackCompleted,
   })  : _recoveryResult = recoveryResult,
         _restoreEngine = restoreEngine ?? RestoreEngine(),
         _storageAdapter = storageAdapter ?? GoogleDriveBackupService(),
         _completionStore = completionStore ?? RecoveryCompletionStore(),
+        _backupLock = backupLock ?? BackupOperationLock(),
+        _sessionManager = sessionManager ?? SessionManager(),
         _customTempDir = customTempDir,
-        _customDocumentsDir = customDocumentsDir {
+        _customDocumentsDir = customDocumentsDir,
+        _onRestoreCompleted = onRestoreCompleted,
+        _onRollbackCompleted = onRollbackCompleted {
     if (_recoveryResult.isEligible) {
       _state = FirstRunRecoveryUiState.ready;
     } else {
@@ -106,7 +120,9 @@ class FirstRunRecoveryController extends ChangeNotifier {
   /// Downloads and executes atomic restoration of the recommended cloud backup.
   ///
   /// Prevents concurrent or duplicate calls while an operation is running.
-  Future<bool> restoreRecommendedBackup() async {
+  Future<bool> restoreRecommendedBackup({
+    bool forceOfflineOverride = false,
+  }) async {
     // Concurrency guard
     if (_state == FirstRunRecoveryUiState.restoring ||
         _state == FirstRunRecoveryUiState.completed) {
@@ -122,6 +138,21 @@ class FirstRunRecoveryController extends ChangeNotifier {
       return false;
     }
 
+    final lockUserId = _sessionManager.activeUserId ?? 'first_run_recovery';
+    final acquired = await _backupLock.acquire(
+      operation: 'first_run_restore',
+      userId: lockUserId,
+    );
+    if (!acquired) {
+      _setState(
+        FirstRunRecoveryUiState.restoreFailed,
+        error:
+            'Another backup or restore operation is currently in progress. Please wait.',
+        progress: null,
+      );
+      return false;
+    }
+
     _setState(
       FirstRunRecoveryUiState.restoring,
       progress: 'Downloading backup...',
@@ -129,6 +160,7 @@ class FirstRunRecoveryController extends ChangeNotifier {
     );
 
     File? tempDownloadedFile;
+    RestoreResult? completedResult;
     try {
       final downloadDir = _customTempDir ?? await getTemporaryDirectory();
       final destinationFile = File(
@@ -150,7 +182,9 @@ class FirstRunRecoveryController extends ChangeNotifier {
       final result = await _restoreEngine.restoreFromBackup(
         backupFilePath: tempDownloadedFile.path,
         customDocumentsDir: _customDocumentsDir,
+        forceOfflineOverride: forceOfflineOverride,
       );
+      completedResult = result;
 
       if (result.success) {
         // 3. Mark persistent recovery status only AFTER successful restore
@@ -192,6 +226,22 @@ class FirstRunRecoveryController extends ChangeNotifier {
         try {
           tempDownloadedFile.deleteSync();
         } catch (_) {}
+      }
+      try {
+        if (completedResult?.success == true) {
+          await _backupLock.runWithRestoreCompletionCallback(() async {
+            await _onRestoreCompleted?.call();
+          });
+        } else if (completedResult?.rolledBack == true ||
+            completedResult?.error?.type == RestoreErrorType.rollbackFailed) {
+          try {
+            await _backupLock.runWithRestoreCompletionCallback(() async {
+              await _onRollbackCompleted?.call();
+            });
+          } catch (_) {}
+        }
+      } finally {
+        await _backupLock.release();
       }
     }
   }
@@ -317,6 +367,8 @@ class FirstRunRecoveryController extends ChangeNotifier {
         return 'Failed to commit attachment files. Database restored cleanly.';
       case RestoreErrorType.verificationFailed:
         return 'Post-restore verification failed. System rolled back to safety snapshot.';
+      case RestoreErrorType.rollbackFailed:
+        return 'Post-restore verification failed and rollback to safety snapshot also failed. A safety snapshot remains saved on device.';
       case RestoreErrorType.cleanupFailed:
         return 'Restore completed, but temporary files could not be cleaned up.';
     }

@@ -305,6 +305,12 @@ class AttachmentUriResolver {
 
     void addStandardDirsForName(String name) {
       if (name.isEmpty) return;
+      if (name.contains('..') || name.contains('/') || name.contains('\\')) {
+        return;
+      }
+      if (isAudioAttachmentPath(name)) {
+        candidates.add(p.join(docsDirPath, 'audio', name));
+      }
       candidates.add(p.join(docsDirPath, 'images', name));
       candidates.add(p.join(docsDirPath, name));
       candidates.add(p.join(docsDirPath, 'attachments', name));
@@ -332,6 +338,11 @@ class AttachmentUriResolver {
         final sub = relDecoded.substring('images/'.length);
         if (sub.isNotEmpty) {
           candidates.add(p.joinAll([docsDirPath, 'images', ...sub.split('/')]));
+        }
+      } else if (relDecoded.startsWith('audio/')) {
+        final sub = relDecoded.substring('audio/'.length);
+        if (sub.isNotEmpty) {
+          candidates.add(p.joinAll([docsDirPath, 'audio', ...sub.split('/')]));
         }
       }
     }
@@ -369,7 +380,9 @@ class AttachmentUriResolver {
     if (parsed.isAttachmentScheme) {
       if (effectiveDocsDir == null || effectiveDocsDir.isEmpty) {
         final fallbackName = _tryDecodeSegment(parsed.filename);
-        return fallbackName.isEmpty ? '' : p.join('images', fallbackName);
+        if (fallbackName.isEmpty) return '';
+        final folder = isAudioAttachmentPath(fallbackName) ? 'audio' : 'images';
+        return p.join(folder, fallbackName);
       }
       final candidates = candidatePathsForAttachment(effectiveDocsDir, rawUri);
       if (candidates.isEmpty) return '';
@@ -453,6 +466,24 @@ class AttachmentUriResolver {
       suffix.write('#${parsed.fragment}');
     }
     return '$fileUri$suffix';
+  }
+
+  static const Set<String> _knownAudioExtensions = {
+    '.m4a',
+    '.mp3',
+    '.wav',
+    '.aac',
+    '.ogg',
+    '.flac',
+    '.opus',
+  };
+
+  /// Returns `true` when [pathOrFilename] has a recognized audio attachment extension.
+  static bool isAudioAttachmentPath(String pathOrFilename) {
+    final clean = extractCleanFilename(pathOrFilename);
+    final candidate = clean.isEmpty ? pathOrFilename.trim() : clean;
+    final ext = p.extension(candidate).toLowerCase();
+    return _knownAudioExtensions.contains(ext);
   }
 
   static const Set<String> _knownAttachmentExtensions = {

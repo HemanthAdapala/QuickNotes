@@ -1,8 +1,11 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:google_fonts/google_fonts.dart';
+import 'package:provider/provider.dart';
 
 import '../../controllers/first_run_recovery_controller.dart';
+import '../../providers/notes_provider.dart';
+import '../../providers/tasks_provider.dart';
 import '../../services/backup/remote_backup_metadata.dart';
 import '../../services/recovery/first_run_recovery_state.dart';
 import '../widgets/tactile_button.dart';
@@ -42,8 +45,26 @@ class _FirstRunRecoveryScreenState extends State<FirstRunRecoveryScreen> {
       _controller = widget.controller!;
     } else {
       _isLocalController = true;
+      NotesProvider? notesProvider;
+      TasksProvider? tasksProvider;
+      try {
+        notesProvider = Provider.of<NotesProvider>(context, listen: false);
+      } catch (_) {}
+      try {
+        tasksProvider = Provider.of<TasksProvider>(context, listen: false);
+      } catch (_) {}
       _controller = FirstRunRecoveryController(
         recoveryResult: widget.recoveryResult,
+        onRestoreCompleted: () async {
+          await notesProvider?.loadFolders();
+          await notesProvider?.loadNotes();
+          await tasksProvider?.refresh();
+        },
+        onRollbackCompleted: () async {
+          await notesProvider?.loadFolders();
+          await notesProvider?.loadNotes();
+          await tasksProvider?.refresh();
+        },
       );
     }
   }
