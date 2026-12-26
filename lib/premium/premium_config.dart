@@ -12,12 +12,48 @@ class PremiumBackendConfig {
   /// Pinned Ed25519 public keys indexed by key ID (`kid`).
   ///
   /// Operational Rule:
-  /// During a planned key rotation, the new public key ('v2') is added here
-  /// alongside the existing key ('v1') before the server cutover.
+  /// During a planned key rotation, the new public key ('v2' / 'prod-v2') is
+  /// added here alongside the existing key before the server cutover.
   static const Map<String, String> trustedPublicKeys = {
     // Staging pinned public key (32-byte Ed25519 raw public key base64)
     'v1': 'E3XUIUC7AqNxLreAd0EnnNb7xyDlC6RZGGvPVE+Q3TU=',
+    // Production pinned public key (32-byte Ed25519 raw public key base64)
+    'prod-v1': '7kZXAqhx2swXaGGhY/tu4PHQLtM7zVUoMoIQpFstsoc=',
   };
+
+  /// Approved production signing key ID (`kid`).
+  static const String productionKeyId = 'prod-v1';
+
+  /// Approved staging signing key ID (`kid`).
+  static const String stagingKeyId = 'v1';
+
+  /// Approved production issuer URL (used for validation only; never a silent
+  /// fallback for [issuerUrl]).
+  static const String productionIssuerUrl =
+      'https://quicknotes-entitlements.hemanth1-adapala.workers.dev';
+
+  /// Approved staging issuer URL (used for environment-specific key isolation).
+  static const String stagingIssuerUrl =
+      'https://quicknotes-entitlements-staging.hemanth1-adapala.workers.dev';
+
+  /// Returns the pinned public key for [productionKeyId], if registered.
+  static String? get productionPublicKey => trustedPublicKeys[productionKeyId];
+
+  /// Returns the environment-pinned public key for [kid] strictly bound to
+  /// [issuer]. Fails closed (`null`) for cross-environment key IDs and
+  /// unrecognized issuers — never falls back to the combined key map.
+  static String? publicKeyForIssuer({
+    required String issuer,
+    required String kid,
+  }) {
+    if (issuer == productionIssuerUrl) {
+      return kid == productionKeyId ? trustedPublicKeys[productionKeyId] : null;
+    }
+    if (issuer == stagingIssuerUrl) {
+      return kid == stagingKeyId ? trustedPublicKeys[stagingKeyId] : null;
+    }
+    return null;
+  }
 
   /// Expected bundle/package identifier for lease audience verification.
   static const String expectedAudience = 'com.quicknotes.byhmnth';

@@ -151,6 +151,17 @@ class _PremiumPurchaseSuccessDialogState
   late final Animation<double> _fadeAnimation;
   late final Animation<double> _sparkleAnimation;
   bool _hasDismissed = false;
+  bool _orderIdCopied = false;
+
+  Future<void> _copyOrderId(String orderId) async {
+    try {
+      await Clipboard.setData(ClipboardData(text: orderId));
+      if (!mounted) return;
+      setState(() => _orderIdCopied = true);
+    } catch (_) {
+      // Clipboard errors must never block the purchase-success experience.
+    }
+  }
 
   @override
   void initState() {
@@ -396,7 +407,86 @@ class _PremiumPurchaseSuccessDialogState
               ],
             ),
           ),
-          const SizedBox(height: 22),
+          const SizedBox(height: 16),
+
+          // ── Optional Order ID (for refund/support reference) ──────────────
+          if (widget.transactionId != null &&
+              widget.transactionId!.trim().isNotEmpty) ...[
+            Builder(
+              builder: (context) {
+                final orderId = widget.transactionId!.trim();
+                return Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 8,
+                  ),
+                  decoration: BoxDecoration(
+                    color: pillBg,
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: pillBorder, width: 1.0),
+                  ),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(
+                              'Order ID',
+                              style: GoogleFonts.inter(
+                                fontSize: 10.5,
+                                fontWeight: FontWeight.w600,
+                                color: textSecondary,
+                              ),
+                            ),
+                            const SizedBox(height: 2),
+                            Text(
+                              orderId,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: GoogleFonts.inter(
+                                fontSize: 12.0,
+                                fontWeight: FontWeight.w600,
+                                color: textPrimary,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      Semantics(
+                        button: true,
+                        label: _orderIdCopied
+                            ? 'Order ID copied'
+                            : 'Copy Order ID',
+                        child: InkWell(
+                          key: const Key('copy_order_id_button'),
+                          borderRadius: BorderRadius.circular(8),
+                          onTap: () => _copyOrderId(orderId),
+                          child: Padding(
+                            padding: const EdgeInsets.all(6),
+                            child: Icon(
+                              _orderIdCopied
+                                  ? Icons.check_rounded
+                                  : Icons.copy_rounded,
+                              size: 16,
+                              color: _orderIdCopied
+                                  ? const Color(0xFF34C759)
+                                  : textSecondary,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                );
+              },
+            ),
+            const SizedBox(height: 18),
+          ] else
+            const SizedBox(height: 6),
 
           // ── Primary Action: "Let's go" ─────────────────────────────────────
           TactileButton(

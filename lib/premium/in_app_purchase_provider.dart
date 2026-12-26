@@ -4,6 +4,9 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:in_app_purchase/in_app_purchase.dart';
+import 'jws_lease_verifier.dart';
+import 'lease_status_checker.dart';
+import 'premium_config.dart';
 import 'premium_entitlement.dart';
 import 'premium_entitlement_manager.dart';
 import 'premium_product.dart';
@@ -30,12 +33,16 @@ class InAppPurchaseProvider with WidgetsBindingObserver implements PurchaseProvi
   final PurchaseVerifier _verifier;
   final PremiumEntitlementManager? _entitlementManager;
   final FlutterSecureStorage _secureStorage;
+  final LeaseStatusChecker? _leaseStatusChecker;
+  final JwsLeaseVerifier _statusLeaseVerifier;
+  final Duration _foregroundCheckInterval;
 
   final Duration _restoreTimeoutDuration;
 
   bool _isAvailable = false;
   bool _isUserRestoring = false;
   bool _isBackgroundReconciling = false;
+  bool _isCheckingLeaseStatus = false;
   bool _isObserverRegistered = false;
   bool _isDisposed = false;
   ProductDetails? _productDetails;
@@ -52,6 +59,7 @@ class InAppPurchaseProvider with WidgetsBindingObserver implements PurchaseProvi
 
   StreamSubscription<List<PurchaseDetails>>? _purchaseSubscription;
   Timer? _restoreTimeoutTimer;
+  Timer? _foregroundStatusTimer;
   int _restoreOperationCounter = 0;
 
   InAppPurchaseProvider({
@@ -59,6 +67,9 @@ class InAppPurchaseProvider with WidgetsBindingObserver implements PurchaseProvi
     PurchaseVerifier? verifier,
     PremiumEntitlementManager? entitlementManager,
     FlutterSecureStorage? secureStorage,
+    LeaseStatusChecker? leaseStatusChecker,
+    JwsLeaseVerifier? statusLeaseVerifier,
+    Duration foregroundCheckInterval = LeaseStatusChecker.successThrottleDuration,
     Duration restoreTimeoutDuration = const Duration(seconds: 5),
   })  : _iap = inAppPurchase ?? InAppPurchase.instance,
         _verifier = verifier ??
@@ -67,6 +78,12 @@ class InAppPurchaseProvider with WidgetsBindingObserver implements PurchaseProvi
                 : const DefaultPurchaseVerifier()),
         _entitlementManager = entitlementManager,
         _secureStorage = secureStorage ?? const FlutterSecureStorage(),
+        _leaseStatusChecker = leaseStatusChecker ??
+            (entitlementManager != null && PremiumBackendConfig.isConfigured
+                ? LeaseStatusChecker(secureStorage: secureStorage)
+                : null),
+        _statusLeaseVerifier = statusLeaseVerifier ?? const JwsLeaseVerifier(),
+        _foregroundCheckInterval = foregroundCheckInterval,
         _restoreTimeoutDuration = restoreTimeoutDuration;
 
   @override
@@ -165,6 +182,116 @@ class InAppPurchaseProvider with WidgetsBindingObserver implements PurchaseProvi
               _entitlementManager!.isLeaseExpired)) {
         unawaited(reconcilePurchases(isUserTriggered: false));
       }
+      // Also run throttled status check whenever a cached lease exists (active or expired).
+      unawaited(checkLeaseStatusIfDue());
+    } else if (_entitlementManager?.currentLease != null) {
+      // Store billing may report unavailable transiently while network is up; check opportunistically.
+      unawaited(checkLeaseStatusIfDue());
+    }
+
+    _startForegroundStatusTimer();
+  }
+
+  void _startForegroundStatusTimer() {
+    _cancelForegroundStatusTimer();
+    if (_isDisposed || _leaseStatusChecker == null || _entitlementManager == null) {
+      return;
+    }
+    _foregroundStatusTimer = Timer.periodic(_foregroundCheckInterval, (_) {
+      if (_isDisposed) {
+        _cancelForegroundStatusTimer();
+        return;
+      }
+      unawaited(checkLeaseStatusIfDue());
+    });
+  }
+
+  void _cancelForegroundStatusTimer() {
+    _foregroundStatusTimer?.cancel();
+    _foregroundStatusTimer = null;
+  }
+
+  /// Opportunistically checks a cached lease against `POST /check-lease-status`.
+  ///
+  /// - Accepts an unexpired active lease OR an expired lease whose signature and
+  ///   claims pass [JwsLeaseVerifier.isLeaseValidForStatusLookup].
+  /// - Never submits missing, malformed, or tampered leases.
+  /// - Never reactivates, grants, or extends an expired lease on `ACTIVE`.
+  /// - Invalidates the matching cached lease on a verified `REVOKED` response.
+  /// - Yields during user purchase/restore/verify/activate operations.
+  Future<LeaseStatusCheckResult?> checkLeaseStatusIfDue() async {
+    if (_isDisposed || _isCheckingLeaseStatus) return null;
+    final manager = _entitlementManager;
+    final checker = _leaseStatusChecker;
+    if (manager == null || checker == null) return null;
+
+    // Yield during user-initiated purchase or restore flows
+    if (_isUserRestoring ||
+        _currentState.status == PurchaseActionStatus.purchasing ||
+        _currentState.status == PurchaseActionStatus.restoring ||
+        _currentState.status == PurchaseActionStatus.verifying ||
+        _currentState.status == PurchaseActionStatus.activating) {
+      return null;
+    }
+
+    if (manager.effectiveEntitlement.storeSource == StoreSource.debug) {
+      return null;
+    }
+
+    final snapshotLease = manager.currentLease;
+    if (snapshotLease == null || snapshotLease.rawCompactToken.isEmpty) {
+      return null;
+    }
+
+    // Distinguish unexpired active leases from expired (lookup-only) leases.
+    // Both must be genuinely signed by this app; malformed/invalid leases are rejected.
+    final bool isLookupEligible = snapshotLease.isExpired()
+        ? _statusLeaseVerifier.isLeaseValidForStatusLookup(
+            snapshotLease.rawCompactToken,
+            expectedIssuer: checker.issuerUrl.isEmpty ? null : checker.issuerUrl,
+          )
+        : (manager.isPremiumActive &&
+            _statusLeaseVerifier.isLeaseValidForStatusLookup(
+              snapshotLease.rawCompactToken,
+              expectedIssuer: checker.issuerUrl.isEmpty ? null : checker.issuerUrl,
+            ));
+
+    if (!isLookupEligible) {
+      return null;
+    }
+
+    _isCheckingLeaseStatus = true;
+    try {
+      final result = await checker.checkStatusIfDue(snapshotLease);
+      if (_isDisposed) return result;
+
+      // Never allow an in-flight status check to revoke during a purchase/restore
+      if (_isUserRestoring ||
+          _currentState.status == PurchaseActionStatus.purchasing ||
+          _currentState.status == PurchaseActionStatus.restoring ||
+          _currentState.status == PurchaseActionStatus.verifying ||
+          _currentState.status == PurchaseActionStatus.activating) {
+        return result;
+      }
+
+      // NOTE: ACTIVE is intentionally a no-op here — an expired lease can NEVER
+      // regain Premium or be extended via /check-lease-status.
+      if (result.outcome == LeaseStatusCheckOutcomeType.revoked &&
+          result.verifiedStatus != null &&
+          result.verifiedStatus!.leaseJti == snapshotLease.jti) {
+        final invalidated = await manager.invalidateLeaseIfMatching(
+          expectedLeaseJti: snapshotLease.jti,
+          expectedRawCompactToken: snapshotLease.rawCompactToken,
+          status: EntitlementStatus.revoked,
+        );
+        if (invalidated && !_entitlementController.isClosed) {
+          _entitlementController.add(manager.authoritativeEntitlement);
+        }
+      }
+
+      return result;
+    } finally {
+      _isCheckingLeaseStatus = false;
     }
   }
 
@@ -625,8 +752,18 @@ class InAppPurchaseProvider with WidgetsBindingObserver implements PurchaseProvi
       return;
     }
 
-    // 2. Replay deduplication: if this transaction was already processed
-    if (_processedTransactionIds.contains(txId)) {
+    final bool isPreviouslyProcessed = _processedTransactionIds.contains(txId);
+    final bool isRenewalNeeded = _entitlementManager != null &&
+        (_entitlementManager!.requiresReverification ||
+            _entitlementManager!.isLeaseExpired ||
+            _entitlementManager!.authoritativeEntitlement.status ==
+                EntitlementStatus.none ||
+            _entitlementManager!.authoritativeEntitlement.status ==
+                EntitlementStatus.verificationRequired);
+
+    // 2. Replay deduplication: if this transaction was already processed and
+    // current entitlement/lease does not require renewal or re-verification
+    if (isPreviouslyProcessed && !isRenewalNeeded) {
       if (kDebugMode) {
         print(
           'PURCHASE PROVIDER [Deduplication]: Transaction "$txId" was already processed. Acknowledging if pending, no duplicate success.',
@@ -642,6 +779,7 @@ class InAppPurchaseProvider with WidgetsBindingObserver implements PurchaseProvi
 
     final bool isRestore = purchaseDetails.status == PurchaseStatus.restored;
     final bool wasAlreadyActive = _entitlementManager?.isPremiumActive == true;
+    final bool isRenewal = isPreviouslyProcessed && isRenewalNeeded;
 
     _isUserRestoring = false;
     _isBackgroundReconciling = false;
@@ -774,25 +912,30 @@ class InAppPurchaseProvider with WidgetsBindingObserver implements PurchaseProvi
         }
       }
 
-      // 8. Record durable processed transaction to prevent repeated success
-      try {
-        await _recordProcessedTransaction(txId);
-      } catch (e) {
-        if (kDebugMode) {
-          print('PURCHASE PROVIDER [Durable History Error]: $e');
+      // 8. Record durable processed transaction if not already recorded
+      if (!isPreviouslyProcessed) {
+        try {
+          await _recordProcessedTransaction(txId);
+        } catch (e) {
+          if (kDebugMode) {
+            print('PURCHASE PROVIDER [Durable History Error]: $e');
+          }
+          // Failure to write to history does not revoke entitlement or crash flow
         }
-        // Failure to write to history does not revoke entitlement or crash flow
       }
 
       // 9. Emit entitlement stream
       _entitlementController.add(verifiedEntitlement);
 
-      // 10. Emit confirmed success state:
-      // If an existing entitlement was already active and this is a restore, do not emit duplicate success celebration.
-      if (isRestore && wasAlreadyActive) {
+      // 10. Emit confirmed state:
+      // Existing restorations and renewals of already-processed transactions transition
+      // to idle without replaying a duplicate new-purchase success celebration.
+      if ((isRestore && wasAlreadyActive) || isRenewal) {
         if (kDebugMode) {
           print(
-            'PURCHASE PROVIDER [Restore]: Existing entitlement restored without repeating celebration.',
+            isRenewal
+                ? 'PURCHASE PROVIDER [Renewal]: Existing entitlement lease renewed cleanly.'
+                : 'PURCHASE PROVIDER [Restore]: Existing entitlement restored without repeating celebration.',
           );
         }
         _updateState(
@@ -853,6 +996,10 @@ class InAppPurchaseProvider with WidgetsBindingObserver implements PurchaseProvi
             _entitlementManager!.isLeaseExpired)) {
       await reconcilePurchases(isUserTriggered: false);
     }
+    if (_entitlementManager?.currentLease != null) {
+      unawaited(checkLeaseStatusIfDue());
+    }
+    _startForegroundStatusTimer();
   }
 
   @override
@@ -860,12 +1007,18 @@ class InAppPurchaseProvider with WidgetsBindingObserver implements PurchaseProvi
     if (_isDisposed) return;
     if (state == AppLifecycleState.resumed) {
       onAppResume();
+    } else if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.detached) {
+      _cancelForegroundStatusTimer();
     }
   }
 
   @override
   void dispose() {
     _isDisposed = true;
+    _cancelForegroundStatusTimer();
     if (_isObserverRegistered) {
       try {
         WidgetsBinding.instance.removeObserver(this);

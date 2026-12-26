@@ -15,6 +15,7 @@ class FakeInAppPurchase implements InAppPurchase {
   bool buyNonConsumableResult = true;
   bool restorePurchasesCalled = false;
   bool restorePurchasesThrows = false;
+  VoidCallback? onRestorePurchases;
   List<PurchaseDetails> completedPurchases = [];
 
   final StreamController<List<PurchaseDetails>> _purchaseStreamController =
@@ -72,6 +73,7 @@ class FakeInAppPurchase implements InAppPurchase {
     if (restorePurchasesThrows) {
       throw Exception('Store network timeout');
     }
+    onRestorePurchases?.call();
   }
 
   @override
@@ -941,4 +943,316 @@ void main() {
       session2EntitlementManager.dispose();
     });
   });
+
+  group('Phase 3A.4 — Reconciliation & Renewal Lifecycle Tests', () {
+    late FakeInAppPurchase fakeIap;
+    late PremiumEntitlementManager entitlementManager;
+
+    setUp(() {
+      FlutterSecureStorage.setMockInitialValues({});
+      SharedPreferences.setMockInitialValues({});
+      fakeIap = FakeInAppPurchase();
+    });
+
+    tearDown(() {
+      entitlementManager.dispose();
+    });
+
+    JwsLease createLease({
+      required DateTime issuedAt,
+      required DateTime expiresAt,
+    }) {
+      return JwsLease(
+        kid: 'v1',
+        issuer: 'https://staging-lifecycle.quicknotes.test',
+        audience: 'com.quicknotes.byhmnth',
+        subject: 'sub_hash',
+        entitlement: 'premium',
+        productId: premiumLifetimeProductId,
+        status: 'ACTIVE',
+        issuedAt: issuedAt,
+        notBefore: issuedAt,
+        expiresAt: expiresAt,
+        jti: 'jti_${issuedAt.millisecondsSinceEpoch}',
+        rawCompactToken: 'h.p.s',
+      );
+    }
+
+    test('G. Concurrent & repeated emissions on expired lease call verifier once in-flight and deduplicate post-renewal', () async {
+      final now = DateTime.now().toUtc();
+      const txId = 'tx_concurrent_renewal_g';
+      const storage = FlutterSecureStorage();
+      await storage.write(
+        key: PremiumEntitlementManager.keyCachedEntitlement,
+        value: jsonEncode(
+          PremiumEntitlement.active(
+            productId: premiumLifetimeProductId,
+            storeSource: StoreSource.google,
+            transactionReference: txId,
+          ).toJson(),
+        ),
+      );
+      await storage.write(
+        key: PremiumEntitlementManager.keyCachedLease,
+        value: jsonEncode(
+          createLease(
+            issuedAt: now.subtract(const Duration(days: 8)),
+            expiresAt: now.subtract(const Duration(days: 1)),
+          ).toJson(),
+        ),
+      );
+      await storage.write(
+        key: InAppPurchaseProvider.keyProcessedTransactions,
+        value: jsonEncode([txId]),
+      );
+
+      entitlementManager = PremiumEntitlementManager(isDebug: false, requireLease: true);
+      await entitlementManager.initialize();
+
+      final delayedVerifier = _LifecycleDelayedRenewalVerifier(
+        entitlementManager: entitlementManager,
+        freshLease: createLease(
+          issuedAt: now,
+          expiresAt: now.add(const Duration(days: 7)),
+        ),
+      );
+      final provider = InAppPurchaseProvider(
+        inAppPurchase: fakeIap,
+        verifier: delayedVerifier,
+        entitlementManager: entitlementManager,
+        restoreTimeoutDuration: const Duration(milliseconds: 50),
+      );
+      await provider.initialize();
+      addTearDown(provider.dispose);
+
+      final purchase = createTestPurchaseDetails(
+        productID: premiumLifetimeProductId,
+        status: PurchaseStatus.restored,
+        purchaseID: txId,
+        pendingCompletePurchase: false,
+      );
+
+      // Concurrent duplicate emissions while first renewal is still in flight
+      fakeIap.emitPurchases([purchase]);
+      fakeIap.emitPurchases([purchase]);
+      await pumpEventQueue();
+      expect(delayedVerifier.callCount, equals(1));
+
+      // Complete verification & renewal
+      delayedVerifier.completer.complete(
+        PremiumEntitlement.active(
+          productId: premiumLifetimeProductId,
+          storeSource: StoreSource.google,
+          transactionReference: txId,
+        ),
+      );
+      await pumpEventQueue();
+
+      expect(entitlementManager.isPremiumActive, isTrue);
+      expect(entitlementManager.isLeaseExpired, isFalse);
+
+      // Subsequent emission after lease is valid must be deduplicated
+      fakeIap.emitPurchases([purchase]);
+      await pumpEventQueue();
+      expect(delayedVerifier.callCount, equals(1));
+    });
+
+    test('Initialization reconciliation auto-renews expired lease despite cached keyProcessedTransactions', () async {
+      final now = DateTime.now().toUtc();
+      const txId = 'tx_init_reconcile_renewal';
+      const storage = FlutterSecureStorage();
+      await storage.write(
+        key: PremiumEntitlementManager.keyCachedEntitlement,
+        value: jsonEncode(
+          PremiumEntitlement.active(
+            productId: premiumLifetimeProductId,
+            storeSource: StoreSource.google,
+            transactionReference: txId,
+          ).toJson(),
+        ),
+      );
+      await storage.write(
+        key: PremiumEntitlementManager.keyCachedLease,
+        value: jsonEncode(
+          createLease(
+            issuedAt: now.subtract(const Duration(days: 8)),
+            expiresAt: now.subtract(const Duration(days: 1)),
+          ).toJson(),
+        ),
+      );
+      await storage.write(
+        key: InAppPurchaseProvider.keyProcessedTransactions,
+        value: jsonEncode([txId]),
+      );
+
+      entitlementManager = PremiumEntitlementManager(isDebug: false, requireLease: true);
+      await entitlementManager.initialize();
+      expect(entitlementManager.isLeaseExpired, isTrue);
+
+      final verifier = _LifecycleCountingRenewalVerifier(
+        entitlementManager: entitlementManager,
+        freshLease: createLease(
+          issuedAt: now,
+          expiresAt: now.add(const Duration(days: 7)),
+        ),
+      );
+
+      final provider = InAppPurchaseProvider(
+        inAppPurchase: fakeIap,
+        verifier: verifier,
+        entitlementManager: entitlementManager,
+        restoreTimeoutDuration: const Duration(milliseconds: 50),
+      );
+      addTearDown(provider.dispose);
+
+      fakeIap.onRestorePurchases = () {
+        fakeIap.emitPurchases([
+          createTestPurchaseDetails(
+            productID: premiumLifetimeProductId,
+            status: PurchaseStatus.restored,
+            purchaseID: txId,
+            pendingCompletePurchase: false,
+          ),
+        ]);
+      };
+
+      final states = <PurchaseStateUpdate>[];
+      final sub = provider.stateStream.listen(states.add);
+
+      await provider.initialize();
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      await pumpEventQueue();
+
+      expect(fakeIap.restorePurchasesCalled, isTrue);
+      expect(verifier.callCount, equals(1));
+      expect(entitlementManager.isPremiumActive, isTrue);
+      expect(entitlementManager.isLeaseExpired, isFalse);
+      expect(states.any((s) => s.status == PurchaseActionStatus.success), isFalse);
+      expect(fakeIap.completedPurchases, isEmpty);
+      await sub.cancel();
+    });
+
+    test('App resume reconciliation auto-renews expired lease and respects pendingCompletePurchase', () async {
+      final now = DateTime.now().toUtc();
+      const txId = 'tx_resume_reconcile_renewal';
+      entitlementManager = PremiumEntitlementManager(isDebug: false, requireLease: true);
+      await entitlementManager.initialize();
+
+      // Start with an active lease at initialization
+      await entitlementManager.updateEntitlement(
+        PremiumEntitlement.active(
+          productId: premiumLifetimeProductId,
+          storeSource: StoreSource.google,
+          transactionReference: txId,
+        ),
+      );
+      await entitlementManager.updateLease(
+        createLease(
+          issuedAt: now.subtract(const Duration(days: 1)),
+          expiresAt: now.add(const Duration(days: 6)),
+        ),
+      );
+      const storage = FlutterSecureStorage();
+      await storage.write(
+        key: InAppPurchaseProvider.keyProcessedTransactions,
+        value: jsonEncode([txId]),
+      );
+
+      final verifier = _LifecycleCountingRenewalVerifier(
+        entitlementManager: entitlementManager,
+        freshLease: createLease(
+          issuedAt: now,
+          expiresAt: now.add(const Duration(days: 7)),
+        ),
+      );
+      final provider = InAppPurchaseProvider(
+        inAppPurchase: fakeIap,
+        verifier: verifier,
+        entitlementManager: entitlementManager,
+        restoreTimeoutDuration: const Duration(milliseconds: 50),
+      );
+      addTearDown(provider.dispose);
+
+      await provider.initialize();
+      expect(fakeIap.restorePurchasesCalled, isFalse);
+
+      // Lease expires while app was backgrounded
+      await entitlementManager.updateLease(
+        createLease(
+          issuedAt: now.subtract(const Duration(days: 8)),
+          expiresAt: now.subtract(const Duration(minutes: 5)),
+        ),
+      );
+      expect(entitlementManager.isLeaseExpired, isTrue);
+
+      final pendingPurchase = createTestPurchaseDetails(
+        productID: premiumLifetimeProductId,
+        status: PurchaseStatus.restored,
+        purchaseID: txId,
+        pendingCompletePurchase: true,
+      );
+      fakeIap.onRestorePurchases = () {
+        fakeIap.emitPurchases([pendingPurchase]);
+      };
+
+      final states = <PurchaseStateUpdate>[];
+      final sub = provider.stateStream.listen(states.add);
+
+      provider.didChangeAppLifecycleState(AppLifecycleState.resumed);
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      await pumpEventQueue();
+
+      expect(fakeIap.restorePurchasesCalled, isTrue);
+      expect(verifier.callCount, equals(1));
+      expect(entitlementManager.isPremiumActive, isTrue);
+      expect(entitlementManager.isLeaseExpired, isFalse);
+      expect(fakeIap.completedPurchases, contains(pendingPurchase));
+      expect(states.any((s) => s.status == PurchaseActionStatus.success), isFalse);
+      await sub.cancel();
+    });
+  });
+}
+
+class _LifecycleDelayedRenewalVerifier implements PurchaseVerifier {
+  final PremiumEntitlementManager entitlementManager;
+  final JwsLease freshLease;
+  final Completer<PremiumEntitlement?> completer = Completer<PremiumEntitlement?>();
+  int callCount = 0;
+
+  _LifecycleDelayedRenewalVerifier({
+    required this.entitlementManager,
+    required this.freshLease,
+  });
+
+  @override
+  Future<PremiumEntitlement?> verifyPurchase(PurchaseDetails purchaseDetails) async {
+    callCount++;
+    final result = await completer.future;
+    if (result != null && result.isActive) {
+      await entitlementManager.updateLease(freshLease);
+    }
+    return result;
+  }
+}
+
+class _LifecycleCountingRenewalVerifier implements PurchaseVerifier {
+  final PremiumEntitlementManager entitlementManager;
+  final JwsLease freshLease;
+  int callCount = 0;
+
+  _LifecycleCountingRenewalVerifier({
+    required this.entitlementManager,
+    required this.freshLease,
+  });
+
+  @override
+  Future<PremiumEntitlement?> verifyPurchase(PurchaseDetails purchaseDetails) async {
+    callCount++;
+    await entitlementManager.updateLease(freshLease);
+    return PremiumEntitlement.active(
+      productId: purchaseDetails.productID,
+      storeSource: StoreSource.google,
+      transactionReference: purchaseDetails.purchaseID,
+    );
+  }
 }

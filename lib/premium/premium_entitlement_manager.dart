@@ -109,6 +109,11 @@ class PremiumEntitlementManager extends ChangeNotifier {
   bool get isPremiumActive {
     if (!effectiveEntitlement.isActive) return false;
     if (_requiresReverification) return false;
+    if (_requireLease &&
+        effectiveEntitlement.storeSource != StoreSource.debug &&
+        (_currentLease == null || _currentLease!.isExpired())) {
+      return false;
+    }
     if (_currentLease != null && _currentLease!.isExpired()) return false;
     return true;
   }
@@ -284,7 +289,12 @@ class PremiumEntitlementManager extends ChangeNotifier {
   /// updated via administrative / store synchronization.
   /// Returns `true` if persistence and activation succeeded, `false` otherwise.
   Future<bool> updateEntitlement(PremiumEntitlement entitlement) async {
-    if (_currentEntitlement == entitlement && !_requiresReverification) {
+    final bool requiresValidLease = entitlement.isActive &&
+        ((_requireLease && _currentLease == null) ||
+            (_currentLease != null && _currentLease!.isExpired()));
+
+    if (_currentEntitlement == entitlement &&
+        _requiresReverification == requiresValidLease) {
       return true;
     }
 
@@ -302,7 +312,7 @@ class PremiumEntitlementManager extends ChangeNotifier {
       return false;
     }
 
-    _requiresReverification = false;
+    _requiresReverification = requiresValidLease;
     notifyListeners();
     return true;
   }
@@ -373,6 +383,46 @@ class PremiumEntitlementManager extends ChangeNotifier {
       await _secureStorage.write(key: keyCachedEntitlement, value: jsonStr);
       await _secureStorage.delete(key: keyCachedLease);
     } catch (_) {}
+  }
+
+  /// Atomically invalidates the cached entitlement ONLY if the currently active
+  /// lease still matches both [expectedLeaseJti] and [expectedRawCompactToken].
+  ///
+  /// Persists the revoked entitlement and removes the cached lease BEFORE updating
+  /// in-memory state and notifying listeners, so a secure-storage failure never
+  /// silently reports a completed revocation.
+  ///
+  /// Returns `true` if invalidation was persisted and applied, `false` if skipped
+  /// (lease mismatch) or if persistence failed.
+  Future<bool> invalidateLeaseIfMatching({
+    required String expectedLeaseJti,
+    required String expectedRawCompactToken,
+    EntitlementStatus status = EntitlementStatus.revoked,
+  }) async {
+    final activeLease = _currentLease;
+    if (activeLease == null ||
+        activeLease.jti != expectedLeaseJti ||
+        activeLease.rawCompactToken != expectedRawCompactToken) {
+      return false;
+    }
+
+    final updated = _currentEntitlement.copyWith(status: status);
+
+    try {
+      final jsonStr = jsonEncode(updated.toJson());
+      await _secureStorage.write(key: keyCachedEntitlement, value: jsonStr);
+      await _secureStorage.delete(key: keyCachedLease);
+    } catch (_) {
+      return false;
+    }
+
+    _currentLease = null;
+    _requiresReverification = false;
+    _monotonicStopwatch.stop();
+    _monotonicStopwatch.reset();
+    _currentEntitlement = updated;
+    notifyListeners();
+    return true;
   }
 
   /// Clears the local entitlement cache and resets state to un-entitled.

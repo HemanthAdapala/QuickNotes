@@ -236,7 +236,16 @@ class RemotePurchaseVerifier implements PurchaseVerifier {
 
         // Update entitlement manager with valid verified 7-day lease
         if (_entitlementManager != null) {
-          await _entitlementManager!.updateLease(lease);
+          final bool leasePersisted =
+              await _entitlementManager!.updateLease(lease);
+          if (!leasePersisted) {
+            if (kDebugMode) {
+              print(
+                'REMOTE VERIFIER [Error]: Failed to persist JWS lease cleanly. Failing closed.',
+              );
+            }
+            return null;
+          }
         }
 
         final verifiedEntitlement = PremiumEntitlement.active(
