@@ -2,12 +2,22 @@
 // Cloudflare Workers Entrypoint for QuickNotes Premium Entitlement Service (BUG-001)
 
 import {
+  CheckLeaseStatusRequest,
+  CheckLeaseStatusResponse,
   Env,
   LeaseClaims,
+  LeaseStatusClaims,
+  LeaseStatusValue,
   VerifyPurchaseRequest,
   VerifyPurchaseResponse
 } from './types';
-import { encryptToken, sha256Hex, signJwsLease } from './crypto';
+import {
+  encryptToken,
+  sha256Hex,
+  signJwsLease,
+  signStatusToken,
+  verifyLeaseTokenForStatusLookup
+} from './crypto';
 import {
   acknowledgePurchase,
   evaluateGooglePlayResponse,
@@ -15,12 +25,13 @@ import {
   getGoogleAccessToken
 } from './google-play';
 import {
+  getPurchaseStatusByHash,
   insertCancellationTombstone,
   insertPurchase,
   rereadPurchase,
   updatePurchaseCas
 } from './db';
-import { processAckQueue } from './cron';
+import { processAckQueue, syncVoidedPurchases } from './cron';
 
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
@@ -38,6 +49,11 @@ export default {
       return handleVerifyPurchase(request, env);
     }
 
+    // Signed lease status check endpoint (Phase 2F.2E.3)
+    if (request.method === 'POST' && url.pathname === '/check-lease-status') {
+      return handleCheckLeaseStatus(request, env);
+    }
+
     return new Response(JSON.stringify({ error: 'Not Found' }), {
       status: 404,
       headers: { 'Content-Type': 'application/json' }
@@ -45,11 +61,53 @@ export default {
   },
 
   async scheduled(event: ScheduledEvent, env: Env, ctx: ExecutionContext): Promise<void> {
-    ctx.waitUntil(processAckQueue(env));
+    // Run acknowledgement retry queue and voided-purchase synchronization independently
+    // so a failure in one never blocks the other.
+    ctx.waitUntil(
+      Promise.allSettled([
+        processAckQueue(env).catch(() => {
+          console.error(JSON.stringify({ level: 'ERROR', event: 'CRON_ACK_UNHANDLED_ERROR' }));
+        }),
+        syncVoidedPurchases(env).catch(() => {
+          console.error(JSON.stringify({ level: 'ERROR', event: 'CRON_VOIDED_UNHANDLED_ERROR' }));
+        })
+      ])
+    );
   }
 };
 
+function isValidClientIp(ip: string): boolean {
+  if (!ip || ip.length > 64) return false;
+  // IPv4: four 0-255 octets
+  const ipv4Match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ip);
+  if (ipv4Match) {
+    return ipv4Match.slice(1).every(octet => {
+      const n = Number(octet);
+      return n >= 0 && n <= 255 && String(n) === octet;
+    });
+  }
+  // IPv6: hex groups with colons (basic structural check)
+  return /^[0-9a-fA-F:]+$/.test(ip) && ip.includes(':');
+}
+
 export async function handleVerifyPurchase(request: Request, env: Env): Promise<Response> {
+  if (env.VERIFY_RATE_LIMITER) {
+    const clientIp = request.headers.get('CF-Connecting-IP')?.trim() ?? '';
+    if (!isValidClientIp(clientIp)) {
+      return new Response(JSON.stringify({ error: 'Unable to determine client IP' }), {
+        status: 400,
+        headers: { 'Content-Type': 'application/json' }
+      });
+    }
+    const { success } = await env.VERIFY_RATE_LIMITER.limit({ key: clientIp });
+    if (!success) {
+      return new Response(JSON.stringify({ error: 'Too Many Requests' }), {
+        status: 429,
+        headers: { 'Content-Type': 'application/json' }
+      });
+    }
+  }
+
   const nowMs = Date.now();
   let body: VerifyPurchaseRequest;
 
@@ -127,21 +185,29 @@ export async function handleVerifyPurchase(request: Request, env: Env): Promise<
   let accessToken: string;
   try {
     accessToken = await getGoogleAccessToken(env.GOOGLE_SERVICE_ACCOUNT_JSON);
-  } catch (err: any) {
-    console.error('[AUTH_ERROR] Google Service Account token exchange failed:', err);
+  } catch (_) {
+    console.error(JSON.stringify({ level: 'ERROR', event: 'PLAY_AUTH_TOKEN_FAILED' }));
     return new Response(
       JSON.stringify({ error: 'Upstream authentication failed' }),
       { status: 502, headers: { 'Content-Type': 'application/json' } }
     );
   }
 
-  const googleResp = await fetchProductPurchaseV2(package_name, purchase_token, accessToken);
+  const googleResp = await fetchProductPurchaseV2(env.PACKAGE_NAME, purchase_token, accessToken);
   if (googleResp.status !== 200 || !googleResp.data) {
+    console.error(
+      JSON.stringify({
+        level: 'ERROR',
+        event: 'PLAY_UPSTREAM_LOOKUP_FAILED',
+        upstream_status: googleResp.status,
+        package_name: env.PACKAGE_NAME,
+        product_id: env.PRODUCT_ID
+      })
+    );
     return new Response(
       JSON.stringify({
         error: 'UPSTREAM_LOOKUP_FAILED',
-        status: googleResp.status,
-        details: googleResp.errorText
+        status: googleResp.status
       }),
       { status: 502, headers: { 'Content-Type': 'application/json' } }
     );
@@ -223,6 +289,15 @@ export async function handleVerifyPurchase(request: Request, env: Env): Promise<
 
   // ── BRANCH 3: INDETERMINATE OR UNRECOGNIZED STATE ──────────────────────────
   if (evalResult.purchaseState !== 'PURCHASED') {
+    console.error(
+      JSON.stringify({
+        level: 'ERROR',
+        event: 'PLAY_EVALUATION_INDETERMINATE',
+        reason: evalResult.error ?? 'INDETERMINATE_PURCHASE_STATE',
+        raw_purchase_state: evalResult.rawPurchaseState,
+        raw_ack_state: evalResult.rawAckState
+      })
+    );
     return new Response(
       JSON.stringify({ error: 'Indeterminate purchase state' }),
       { status: 502, headers: { 'Content-Type': 'application/json' } }
@@ -314,7 +389,7 @@ export async function handleVerifyPurchase(request: Request, env: Env): Promise<
   }
 
   // 5. Pre-Issuance Re-Check (Defense-in-Depth against rapid cancellation)
-  const preCheckResp = await fetchProductPurchaseV2(package_name, purchase_token, accessToken);
+  const preCheckResp = await fetchProductPurchaseV2(env.PACKAGE_NAME, purchase_token, accessToken);
   if (preCheckResp.status === 200 && preCheckResp.data) {
     const preEval = evaluateGooglePlayResponse(preCheckResp.data, env.PACKAGE_NAME, env.PRODUCT_ID);
     if (preEval.purchaseState === 'CANCELLED') {
@@ -387,6 +462,181 @@ export async function handleVerifyPurchase(request: Request, env: Env): Promise<
     status: 'ACTIVE',
     lease_token: leaseToken,
     expires_at: expSec
+  };
+
+  return new Response(JSON.stringify(responsePayload), {
+    status: 200,
+    headers: { 'Content-Type': 'application/json' }
+  });
+}
+
+// ── POST /check-lease-status (Phase 2F.2E.3) ─────────────────────────────────
+
+const CHECK_LEASE_STATUS_MAX_BYTES = 4096;
+const STATUS_TOKEN_TTL_SEC = 300; // 5 minutes
+const UUID_V4_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+export async function handleCheckLeaseStatus(request: Request, env: Env): Promise<Response> {
+  // Reuse VERIFY_RATE_LIMITER on this POST route (same per-IP contract as /verify-purchase)
+  if (env.VERIFY_RATE_LIMITER) {
+    const clientIp = request.headers.get('CF-Connecting-IP')?.trim() ?? '';
+    if (!isValidClientIp(clientIp)) {
+      return new Response(JSON.stringify({ error: 'Unable to determine client IP' }), {
+        status: 400,
+        headers: { 'Content-Type': 'application/json' }
+      });
+    }
+    const { success } = await env.VERIFY_RATE_LIMITER.limit({ key: clientIp });
+    if (!success) {
+      return new Response(JSON.stringify({ error: 'Too Many Requests' }), {
+        status: 429,
+        headers: { 'Content-Type': 'application/json' }
+      });
+    }
+  }
+
+  // Enforce strict request body size limit before parsing JSON
+  const contentLengthHeader = request.headers.get('Content-Length');
+  if (contentLengthHeader !== null) {
+    const declaredLen = Number(contentLengthHeader);
+    if (Number.isFinite(declaredLen) && declaredLen > CHECK_LEASE_STATUS_MAX_BYTES) {
+      return new Response(JSON.stringify({ error: 'Payload too large' }), {
+        status: 400,
+        headers: { 'Content-Type': 'application/json' }
+      });
+    }
+  }
+
+  let rawBody: string;
+  try {
+    rawBody = await request.text();
+  } catch (_) {
+    return new Response(JSON.stringify({ error: 'Unable to read request body' }), {
+      status: 400,
+      headers: { 'Content-Type': 'application/json' }
+    });
+  }
+
+  if (new TextEncoder().encode(rawBody).byteLength > CHECK_LEASE_STATUS_MAX_BYTES) {
+    return new Response(JSON.stringify({ error: 'Payload too large' }), {
+      status: 400,
+      headers: { 'Content-Type': 'application/json' }
+    });
+  }
+
+  let body: Partial<CheckLeaseStatusRequest>;
+  try {
+    const parsed: unknown = JSON.parse(rawBody);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return new Response(JSON.stringify({ error: 'Invalid JSON payload' }), {
+        status: 400,
+        headers: { 'Content-Type': 'application/json' }
+      });
+    }
+    body = parsed as Partial<CheckLeaseStatusRequest>;
+  } catch (_) {
+    return new Response(JSON.stringify({ error: 'Invalid JSON payload' }), {
+      status: 400,
+      headers: { 'Content-Type': 'application/json' }
+    });
+  }
+
+  const { lease_token, nonce } = body;
+  if (
+    typeof lease_token !== 'string' ||
+    lease_token.trim().length === 0 ||
+    typeof nonce !== 'string' ||
+    !UUID_V4_RE.test(nonce)
+  ) {
+    return new Response(JSON.stringify({ error: 'Missing or invalid lease_token or UUIDv4 nonce' }), {
+      status: 400,
+      headers: { 'Content-Type': 'application/json' }
+    });
+  }
+
+  // Verify submitted compact Ed25519 lease (permits expired leases solely for status lookup)
+  const allowedServerKeys = env.SERVER_ALLOWED_SIGNING_KEYS.split(',').map(k => k.trim()).filter(Boolean);
+  const verification = await verifyLeaseTokenForStatusLookup(lease_token, {
+    signingKeyringJson: env.SIGNING_KEYRING,
+    allowedKeyIds: allowedServerKeys,
+    expectedIssuer: env.ISSUER_URL,
+    expectedAudience: env.PACKAGE_NAME,
+    expectedProductId: env.PRODUCT_ID
+  });
+
+  if (!verification.valid) {
+    console.warn(
+      JSON.stringify({
+        level: 'WARN',
+        event: 'LEASE_STATUS_REJECTED',
+        reason: verification.reason
+      })
+    );
+    return new Response(JSON.stringify({ error: 'Invalid lease token' }), {
+      status: 401,
+      headers: { 'Content-Type': 'application/json' }
+    });
+  }
+
+  // Read-only D1 lookup (works identically when encrypted_token is NULL)
+  let record;
+  try {
+    record = await getPurchaseStatusByHash(env.DB, verification.lease.sub);
+  } catch (_) {
+    console.error(JSON.stringify({ level: 'ERROR', event: 'LEASE_STATUS_DB_ERROR' }));
+    return new Response(JSON.stringify({ error: 'Internal server error' }), {
+      status: 500,
+      headers: { 'Content-Type': 'application/json' }
+    });
+  }
+
+  let status: LeaseStatusValue;
+  let reason: string | null = null;
+  let stateVersion: number | null = null;
+
+  if (!record) {
+    status = 'UNKNOWN';
+  } else if (record.status === 'REVOKED') {
+    status = 'REVOKED';
+    reason = record.revocation_reason ?? null;
+    stateVersion = record.state_version;
+  } else {
+    status = 'ACTIVE';
+    reason = null;
+    stateVersion = record.state_version;
+  }
+
+  // Sign short-lived Ed25519 status token (typ: 'status+jwt', TTL: 300s)
+  const iatSec = Math.floor(Date.now() / 1000);
+  const claims: LeaseStatusClaims = {
+    iss: env.ISSUER_URL,
+    aud: env.PACKAGE_NAME,
+    sub: verification.lease.sub,
+    lease_jti: verification.lease.jti,
+    nonce,
+    typ: 'status+jwt',
+    status,
+    reason,
+    state_version: stateVersion,
+    iat: iatSec,
+    exp: iatSec + STATUS_TOKEN_TTL_SEC
+  };
+
+  let statusToken: string;
+  try {
+    statusToken = await signStatusToken(claims, env.PRIMARY_SIGNING_KEY_ID, env.SIGNING_KEYRING);
+  } catch (_) {
+    console.error(JSON.stringify({ level: 'ERROR', event: 'LEASE_STATUS_SIGN_ERROR' }));
+    return new Response(JSON.stringify({ error: 'Internal server error' }), {
+      status: 500,
+      headers: { 'Content-Type': 'application/json' }
+    });
+  }
+
+  const responsePayload: CheckLeaseStatusResponse = {
+    status,
+    status_token: statusToken,
+    server_time: iatSec
   };
 
   return new Response(JSON.stringify(responsePayload), {

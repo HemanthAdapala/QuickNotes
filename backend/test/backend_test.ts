@@ -9,6 +9,7 @@ import {
   bytesToBase64Url,
   decryptToken,
   encryptToken,
+  parseKeyringJson,
   sha256Hex,
   signJwsLease,
   stringToBytes
@@ -156,20 +157,82 @@ describe('Crypto Module', () => {
     );
     assert.strictEqual(isValid, true);
   });
+
+  it('parseKeyringJson parses valid JSON without BOM and preserves key IDs and material exactly', () => {
+    const raw = '{"v1":"key_material_123==","v2":"another_key_456=="}';
+    const parsed = parseKeyringJson(raw);
+    assert.deepStrictEqual(Object.keys(parsed), ['v1', 'v2']);
+    assert.strictEqual(parsed.v1, 'key_material_123==');
+    assert.strictEqual(parsed.v2, 'another_key_456==');
+  });
+
+  it('parseKeyringJson removes a single leading U+FEFF BOM without altering key material', async () => {
+    const keyPair = (await crypto.subtle.generateKey('Ed25519', true, ['sign', 'verify'])) as CryptoKeyPair;
+    const pkcs8 = await crypto.subtle.exportKey('pkcs8', keyPair.privateKey);
+    const privB64 = bytesToBase64(new Uint8Array(pkcs8 as ArrayBuffer));
+    const jsonWithoutBom = JSON.stringify({ v1: privB64 });
+    const jsonWithBom = `\uFEFF${jsonWithoutBom}`;
+
+    const parsed = parseKeyringJson(jsonWithBom);
+    assert.strictEqual(parsed.v1, privB64);
+
+    // End-to-end signJwsLease and encryptToken/decryptToken with leading BOM
+    const jws = await signJwsLease(
+      {
+        iss: 'https://test-issuer.workers.dev',
+        aud: 'com.quicknotes.byhmnth',
+        sub: 'token_hash_bom',
+        entitlement: 'premium',
+        product_id: 'quicknotes_premium_lifetime',
+        status: 'ACTIVE',
+        iat: 1700000000,
+        nbf: 1700000000,
+        exp: 1700604800,
+        jti: 'bom-test-uuid'
+      },
+      'v1',
+      jsonWithBom
+    );
+    const parts = jws.split('.');
+    assert.strictEqual(parts.length, 3);
+
+    const aesKeyB64 = bytesToBase64(crypto.getRandomValues(new Uint8Array(32)));
+    const aesKeyringWithBom = `\uFEFF${JSON.stringify({ v1: aesKeyB64 })}`;
+    const encrypted = await encryptToken('tok_bom_123', 'v1', aesKeyringWithBom);
+    const decrypted = await decryptToken(encrypted, aesKeyringWithBom);
+    assert.strictEqual(decrypted, 'tok_bom_123');
+  });
+
+  it('parseKeyringJson rejects empty input, invalid JSON, non-leading BOM, double BOM, and malformed structures', () => {
+    assert.throws(() => parseKeyringJson(''));
+    assert.throws(() => parseKeyringJson('\uFEFF'));
+    assert.throws(() => parseKeyringJson('{not valid json'));
+    assert.throws(() => parseKeyringJson('\uFEFF\uFEFF{"v1":"abc"}'));
+    assert.throws(() => parseKeyringJson(' \uFEFF{"v1":"abc"}'));
+    assert.throws(() => parseKeyringJson('{\uFEFF"v1":"abc"}'));
+    assert.throws(() => parseKeyringJson('null'), /JSON object/);
+    assert.throws(() => parseKeyringJson('["v1"]'), /JSON object/);
+    assert.throws(() => parseKeyringJson('"v1"'), /JSON object/);
+    assert.throws(() => parseKeyringJson('{"v1":""}'), /Invalid key material/);
+    assert.throws(() => parseKeyringJson('{"v1":123}'), /Invalid key material/);
+  });
 });
 
 describe('Google Play Evaluation Logic', () => {
   const pkg = 'com.quicknotes.byhmnth';
   const sku = 'quicknotes_premium_lifetime';
 
-  it('evaluates valid PURCHASED and ACKNOWLEDGED response correctly', () => {
+  it('evaluates realistic ProductPurchaseV2 (no packageName, root purchaseCompletionTime, testPurchaseContext)', () => {
     const raw: ProductPurchaseV2 = {
-      packageName: pkg,
-      productLineItem: [{ productId: sku }],
+      kind: 'androidpublisher#productPurchaseV2',
+      orderId: 'GPA.3311-2222-3333-44444',
+      productLineItem: [{ productId: sku, quantity: 1 }],
       purchaseStateContext: {
-        purchaseState: 'PURCHASED',
-        purchaseCompletionTime: '2026-10-24T12:00:00Z'
+        purchaseState: 'PURCHASED'
       },
+      purchaseCompletionTime: '2026-10-24T12:00:00Z',
+      testPurchaseContext: { item: 'test' },
+      regionCode: 'IN',
       acknowledgementState: 'ACKNOWLEDGEMENT_STATE_ACKNOWLEDGED'
     };
 
@@ -177,11 +240,12 @@ describe('Google Play Evaluation Logic', () => {
     assert.strictEqual(res.purchaseState, 'PURCHASED');
     assert.strictEqual(res.acknowledgementState, 'ACKNOWLEDGED');
     assert.strictEqual(res.purchaseCompletionTimeMs, Date.parse('2026-10-24T12:00:00Z'));
+    assert.strictEqual(res.error, undefined);
   });
 
-  it('evaluates valid PURCHASED and PENDING acknowledgement correctly', () => {
+  it('evaluates valid PURCHASED and PENDING acknowledgement without packageName', () => {
     const raw: ProductPurchaseV2 = {
-      packageName: pkg,
+      kind: 'androidpublisher#productPurchaseV2',
       productLineItem: [{ productId: sku }],
       purchaseStateContext: {
         purchaseState: 'PURCHASED'
@@ -197,7 +261,7 @@ describe('Google Play Evaluation Logic', () => {
 
   it('evaluates CANCELLED response as terminal cancellation', () => {
     const raw: ProductPurchaseV2 = {
-      packageName: pkg,
+      kind: 'androidpublisher#productPurchaseV2',
       productLineItem: [{ productId: sku }],
       purchaseStateContext: {
         purchaseState: 'CANCELLED'
@@ -211,7 +275,7 @@ describe('Google Play Evaluation Logic', () => {
 
   it('evaluates PENDING purchase as payment pending (never granted)', () => {
     const raw: ProductPurchaseV2 = {
-      packageName: pkg,
+      kind: 'androidpublisher#productPurchaseV2',
       productLineItem: [{ productId: sku }],
       purchaseStateContext: {
         purchaseState: 'PENDING'
@@ -223,7 +287,7 @@ describe('Google Play Evaluation Logic', () => {
     assert.strictEqual(res.purchaseState, 'PENDING');
   });
 
-  it('fails closed on package mismatch', () => {
+  it('fails closed when explicit packageName mismatches expectedPackage', () => {
     const raw: ProductPurchaseV2 = {
       packageName: 'com.other.app',
       productLineItem: [{ productId: sku }],
@@ -235,21 +299,74 @@ describe('Google Play Evaluation Logic', () => {
     assert.strictEqual(res.error, 'PACKAGE_NAME_MISMATCH');
   });
 
-  it('fails closed on SKU mismatch', () => {
-    const raw: ProductPurchaseV2 = {
-      packageName: pkg,
+  it('fails closed on SKU mismatch or missing productLineItem', () => {
+    const wrongSku: ProductPurchaseV2 = {
+      kind: 'androidpublisher#productPurchaseV2',
       productLineItem: [{ productId: 'wrong_sku' }],
       purchaseStateContext: { purchaseState: 'PURCHASED' }
     };
+    const res1 = evaluateGooglePlayResponse(wrongSku, pkg, sku);
+    assert.strictEqual(res1.purchaseState, 'INDETERMINATE');
+    assert.strictEqual(res1.error, 'PRODUCT_ID_NOT_FOUND');
+
+    const emptyLineItem = {
+      kind: 'androidpublisher#productPurchaseV2',
+      purchaseStateContext: { purchaseState: 'PURCHASED' }
+    } as unknown as ProductPurchaseV2;
+    const res2 = evaluateGooglePlayResponse(emptyLineItem, pkg, sku);
+    assert.strictEqual(res2.purchaseState, 'INDETERMINATE');
+    assert.strictEqual(res2.error, 'PRODUCT_ID_NOT_FOUND');
+  });
+
+  it('fails closed on malformed payloads, unexpected kind, or unknown purchaseState', () => {
+    const nullRes = evaluateGooglePlayResponse(null as unknown as ProductPurchaseV2, pkg, sku);
+    assert.strictEqual(nullRes.purchaseState, 'INDETERMINATE');
+    assert.strictEqual(nullRes.error, 'MALFORMED_RESPONSE');
+
+    const wrongKind: ProductPurchaseV2 = {
+      kind: 'androidpublisher#subscriptionPurchaseV2',
+      productLineItem: [{ productId: sku }],
+      purchaseStateContext: { purchaseState: 'PURCHASED' }
+    };
+    const kindRes = evaluateGooglePlayResponse(wrongKind, pkg, sku);
+    assert.strictEqual(kindRes.purchaseState, 'INDETERMINATE');
+    assert.strictEqual(kindRes.error, 'UNEXPECTED_RESOURCE_KIND');
+
+    const missingCtx: ProductPurchaseV2 = {
+      kind: 'androidpublisher#productPurchaseV2',
+      productLineItem: [{ productId: sku }]
+    };
+    const missingCtxRes = evaluateGooglePlayResponse(missingCtx, pkg, sku);
+    assert.strictEqual(missingCtxRes.purchaseState, 'INDETERMINATE');
+    assert.strictEqual(missingCtxRes.error, 'PURCHASE_STATE_MISSING');
+
+    const unspecifiedState: ProductPurchaseV2 = {
+      kind: 'androidpublisher#productPurchaseV2',
+      productLineItem: [{ productId: sku }],
+      purchaseStateContext: { purchaseState: 'PURCHASE_STATE_UNSPECIFIED' }
+    };
+    const unspecifiedRes = evaluateGooglePlayResponse(unspecifiedState, pkg, sku);
+    assert.strictEqual(unspecifiedRes.purchaseState, 'INDETERMINATE');
+    assert.strictEqual(unspecifiedRes.error, 'UNRECOGNIZED_PURCHASE_STATE');
+  });
+
+  it('ignores unparseable purchaseCompletionTime cleanly', () => {
+    const raw: ProductPurchaseV2 = {
+      kind: 'androidpublisher#productPurchaseV2',
+      productLineItem: [{ productId: sku }],
+      purchaseStateContext: { purchaseState: 'PURCHASED' },
+      purchaseCompletionTime: 'not-a-timestamp',
+      acknowledgementState: 'ACKNOWLEDGEMENT_STATE_ACKNOWLEDGED'
+    };
 
     const res = evaluateGooglePlayResponse(raw, pkg, sku);
-    assert.strictEqual(res.purchaseState, 'INDETERMINATE');
-    assert.strictEqual(res.error, 'PRODUCT_ID_NOT_FOUND');
+    assert.strictEqual(res.purchaseState, 'PURCHASED');
+    assert.strictEqual(res.purchaseCompletionTimeMs, null);
   });
 
   it('does not coerce unspecified acknowledgement state to PENDING', () => {
     const raw: ProductPurchaseV2 = {
-      packageName: pkg,
+      kind: 'androidpublisher#productPurchaseV2',
       productLineItem: [{ productId: sku }],
       purchaseStateContext: { purchaseState: 'PURCHASED' },
       acknowledgementState: 'ACKNOWLEDGEMENT_STATE_UNSPECIFIED'

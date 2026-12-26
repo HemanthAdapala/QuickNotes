@@ -1,7 +1,12 @@
 // backend/src/db.ts
 // Database operations for Cloudflare D1 with CAS concurrency and tombstone protection
 
-import { AcknowledgementState, PurchaseRow, PurchaseStatus } from './types';
+import {
+  AcknowledgementState,
+  PurchaseRow,
+  PurchaseStatus,
+  VoidedPurchasesSyncState
+} from './types';
 
 export async function rereadPurchase(
   db: D1Database,
@@ -11,6 +16,24 @@ export async function rereadPurchase(
     .prepare('SELECT * FROM purchases WHERE token_hash = ?')
     .bind(tokenHash)
     .first<PurchaseRow>();
+  return row ?? null;
+}
+
+export interface PurchaseStatusProjection {
+  token_hash: string;
+  status: PurchaseStatus;
+  revocation_reason: string | null;
+  state_version: number;
+}
+
+export async function getPurchaseStatusByHash(
+  db: D1Database,
+  tokenHash: string
+): Promise<PurchaseStatusProjection | null> {
+  const row = await db
+    .prepare('SELECT token_hash, status, revocation_reason, state_version FROM purchases WHERE token_hash = ?')
+    .bind(tokenHash)
+    .first<PurchaseStatusProjection>();
   return row ?? null;
 }
 
@@ -227,4 +250,201 @@ export async function claimCandidateRows(
   }
 
   return claimedRows;
+}
+
+// ── Voided Purchases Sync State & Atomic Revocation Helpers ──────────────────
+
+const DEFAULT_VOIDED_SYNC_LEASE_MS = 5 * 60 * 1000; // 5 minutes
+
+export async function claimVoidedSyncState(
+  db: D1Database,
+  packageName: string,
+  nowMs: number,
+  leaseDurationMs: number = DEFAULT_VOIDED_SYNC_LEASE_MS
+): Promise<VoidedPurchasesSyncState | null> {
+  // Ensure row exists without overwriting existing cursor state
+  await db
+    .prepare(
+      `INSERT OR IGNORE INTO voided_purchases_sync_state (
+        package_name, last_seen_end_ms, in_progress_window_start_ms,
+        in_progress_window_end_ms, continuation_token, sync_claim_expires_at,
+        last_run_at_ms, last_success_at_ms, consecutive_failures, last_error_code, updated_at_ms
+      ) VALUES (?, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 0, NULL, ?)`
+    )
+    .bind(packageName, nowMs)
+    .run();
+
+  // Atomically claim the sync lease only if unclaimed or expired
+  const claimRes = await db
+    .prepare(
+      `UPDATE voided_purchases_sync_state
+      SET sync_claim_expires_at = ?,
+          last_run_at_ms = ?,
+          updated_at_ms = ?
+      WHERE package_name = ?
+        AND (sync_claim_expires_at IS NULL OR sync_claim_expires_at <= ?)`
+    )
+    .bind(nowMs + leaseDurationMs, nowMs, nowMs, packageName, nowMs)
+    .run();
+
+  if ((claimRes.meta.changes ?? 0) === 0) {
+    return null;
+  }
+
+  const row = await db
+    .prepare('SELECT * FROM voided_purchases_sync_state WHERE package_name = ?')
+    .bind(packageName)
+    .first<VoidedPurchasesSyncState>();
+
+  return row ?? null;
+}
+
+export async function completeVoidedSyncWindow(
+  db: D1Database,
+  packageName: string,
+  windowEndMs: number,
+  nowMs: number
+): Promise<boolean> {
+  const res = await db
+    .prepare(
+      `UPDATE voided_purchases_sync_state
+      SET last_seen_end_ms = ?,
+          in_progress_window_start_ms = NULL,
+          in_progress_window_end_ms = NULL,
+          continuation_token = NULL,
+          sync_claim_expires_at = NULL,
+          last_success_at_ms = ?,
+          consecutive_failures = 0,
+          last_error_code = NULL,
+          updated_at_ms = ?
+      WHERE package_name = ?`
+    )
+    .bind(windowEndMs, nowMs, nowMs, packageName)
+    .run();
+
+  return (res.meta.changes ?? 0) > 0;
+}
+
+export async function saveVoidedSyncCheckpoint(
+  db: D1Database,
+  packageName: string,
+  params: {
+    windowStartMs: number;
+    windowEndMs: number;
+    continuationToken: string;
+    nowMs: number;
+  }
+): Promise<boolean> {
+  const res = await db
+    .prepare(
+      `UPDATE voided_purchases_sync_state
+      SET in_progress_window_start_ms = ?,
+          in_progress_window_end_ms = ?,
+          continuation_token = ?,
+          sync_claim_expires_at = NULL,
+          last_error_code = NULL,
+          updated_at_ms = ?
+      WHERE package_name = ?`
+    )
+    .bind(
+      params.windowStartMs,
+      params.windowEndMs,
+      params.continuationToken,
+      params.nowMs,
+      packageName
+    )
+    .run();
+
+  return (res.meta.changes ?? 0) > 0;
+}
+
+export async function recordVoidedSyncFailure(
+  db: D1Database,
+  packageName: string,
+  params: {
+    errorCode: string;
+    clearContinuationToken?: boolean;
+    nowMs: number;
+  }
+): Promise<boolean> {
+  if (params.clearContinuationToken) {
+    const res = await db
+      .prepare(
+        `UPDATE voided_purchases_sync_state
+        SET in_progress_window_start_ms = NULL,
+            in_progress_window_end_ms = NULL,
+            continuation_token = NULL,
+            sync_claim_expires_at = NULL,
+            consecutive_failures = consecutive_failures + 1,
+            last_error_code = ?,
+            updated_at_ms = ?
+        WHERE package_name = ?`
+      )
+      .bind(params.errorCode, params.nowMs, packageName)
+      .run();
+    return (res.meta.changes ?? 0) > 0;
+  }
+
+  const res = await db
+    .prepare(
+      `UPDATE voided_purchases_sync_state
+      SET sync_claim_expires_at = NULL,
+          consecutive_failures = consecutive_failures + 1,
+          last_error_code = ?,
+          updated_at_ms = ?
+      WHERE package_name = ?`
+    )
+    .bind(params.errorCode, params.nowMs, packageName)
+    .run();
+
+  return (res.meta.changes ?? 0) > 0;
+}
+
+export async function revokePurchaseFromVoided(
+  db: D1Database,
+  params: {
+    token_hash: string;
+    expected_state_version: number;
+    revocation_reason: string;
+    order_id: string | null;
+    voided_time_ms: number | null;
+    voided_source: number | null;
+    voided_reason: number | null;
+    now_ms: number;
+  }
+): Promise<boolean> {
+  const res = await db
+    .prepare(
+      `UPDATE purchases
+      SET status = 'REVOKED',
+          revocation_reason = ?,
+          encrypted_token = NULL,
+          next_ack_attempt_at = NULL,
+          ack_claim_expires_at = NULL,
+          last_check_status = 'REVOKED',
+          order_id = COALESCE(order_id, ?),
+          voided_time_ms = ?,
+          voided_source = ?,
+          voided_reason = ?,
+          revoked_at_ms = ?,
+          state_version = state_version + 1,
+          updated_at_ms = ?
+      WHERE token_hash = ?
+        AND state_version = ?
+        AND status != 'REVOKED'`
+    )
+    .bind(
+      params.revocation_reason,
+      params.order_id,
+      params.voided_time_ms,
+      params.voided_source,
+      params.voided_reason,
+      params.now_ms,
+      params.now_ms,
+      params.token_hash,
+      params.expected_state_version
+    )
+    .run();
+
+  return (res.meta.changes ?? 0) > 0;
 }

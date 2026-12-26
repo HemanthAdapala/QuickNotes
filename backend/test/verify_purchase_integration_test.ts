@@ -4,6 +4,7 @@
 import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert';
 import worker from '../src/index';
+import { processAckQueue } from '../src/cron';
 import { Env, ProductPurchaseV2, PurchaseRow, PurchaseStatus } from '../src/types';
 import {
   base64UrlToBytes,
@@ -38,6 +39,22 @@ class ControllableMockD1Database {
         return null;
       },
       async all<T>(): Promise<{ results: T[] }> {
+        if (this._query.includes('SELECT * FROM purchases') && this._query.includes('ORDER BY')) {
+          const nowMs = this._bindings[0];
+          const limit = this._bindings[2] ?? 3;
+          const filtered = Array.from(db.rows.values())
+            .filter(
+              r =>
+                r.status === 'ACTIVE' &&
+                r.acknowledgement_state === 'PENDING' &&
+                r.encrypted_token !== null &&
+                r.next_ack_attempt_at !== null &&
+                r.next_ack_attempt_at <= nowMs &&
+                (r.ack_claim_expires_at === null || r.ack_claim_expires_at <= nowMs)
+            )
+            .map(r => ({ ...r }));
+          return { results: filtered.slice(0, limit) as unknown as T[] };
+        }
         return { results: [] };
       },
       async run(): Promise<{ meta: { changes: number } }> {
@@ -117,6 +134,18 @@ class ControllableMockD1Database {
         if (this._query.startsWith('UPDATE purchases')) {
           if (db.simulateCasFailure) {
             return { meta: { changes: 0 } };
+          }
+
+          if (this._query.includes('SET ack_claim_expires_at')) {
+            const [ack_claim_expires_at, now_ms, token_hash, expected_state_version] = this._bindings;
+            const row = db.rows.get(token_hash);
+            if (!row || row.state_version !== expected_state_version || row.status !== 'ACTIVE') {
+              return { meta: { changes: 0 } };
+            }
+            row.ack_claim_expires_at = ack_claim_expires_at;
+            row.state_version++;
+            row.updated_at_ms = now_ms;
+            return { meta: { changes: 1 } };
           }
 
           const [
@@ -247,12 +276,12 @@ describe('Worker HTTP Integration Tests (Production Pipeline)', () => {
       }
       if (urlStr.includes('/purchases/productsv2/tokens/')) {
         const payload: ProductPurchaseV2 = {
-          packageName: 'com.quicknotes.byhmnth',
-          productLineItem: [{ productId: 'quicknotes_premium_lifetime' }],
+          kind: 'androidpublisher#productPurchaseV2',
+          productLineItem: [{ productId: 'quicknotes_premium_lifetime', quantity: 1 }],
           purchaseStateContext: {
-            purchaseState: 'PURCHASED',
-            purchaseCompletionTime: '2026-10-24T12:00:00Z'
+            purchaseState: 'PURCHASED'
           },
+          purchaseCompletionTime: '2026-10-24T12:00:00Z',
           acknowledgementState: 'ACKNOWLEDGEMENT_STATE_ACKNOWLEDGED'
         };
         return new Response(JSON.stringify(payload), {
@@ -364,12 +393,12 @@ describe('Worker HTTP Integration Tests (Production Pipeline)', () => {
         if (callCount === 1) {
           // Initial lookup: Eligible purchase
           const activePayload: ProductPurchaseV2 = {
-            packageName: 'com.quicknotes.byhmnth',
-            productLineItem: [{ productId: 'quicknotes_premium_lifetime' }],
+            kind: 'androidpublisher#productPurchaseV2',
+            productLineItem: [{ productId: 'quicknotes_premium_lifetime', quantity: 1 }],
             purchaseStateContext: {
-              purchaseState: 'PURCHASED',
-              purchaseCompletionTime: '2026-10-24T12:00:00Z'
+              purchaseState: 'PURCHASED'
             },
+            purchaseCompletionTime: '2026-10-24T12:00:00Z',
             acknowledgementState: 'ACKNOWLEDGEMENT_STATE_ACKNOWLEDGED'
           };
           return new Response(JSON.stringify(activePayload), {
@@ -379,12 +408,12 @@ describe('Worker HTTP Integration Tests (Production Pipeline)', () => {
         } else {
           // Pre-issuance recheck: Purchase was cancelled between check 1 and check 2
           const cancelledPayload: ProductPurchaseV2 = {
-            packageName: 'com.quicknotes.byhmnth',
-            productLineItem: [{ productId: 'quicknotes_premium_lifetime' }],
+            kind: 'androidpublisher#productPurchaseV2',
+            productLineItem: [{ productId: 'quicknotes_premium_lifetime', quantity: 1 }],
             purchaseStateContext: {
-              purchaseState: 'CANCELLED',
-              purchaseCompletionTime: '2026-10-24T12:00:00Z'
+              purchaseState: 'CANCELLED'
             },
+            purchaseCompletionTime: '2026-10-24T12:00:00Z',
             acknowledgementState: 'ACKNOWLEDGEMENT_STATE_ACKNOWLEDGED'
           };
           return new Response(JSON.stringify(cancelledPayload), {
@@ -440,12 +469,12 @@ describe('Worker HTTP Integration Tests (Production Pipeline)', () => {
         callCount++;
         if (callCount === 1) {
           const activePayload: ProductPurchaseV2 = {
-            packageName: 'com.quicknotes.byhmnth',
-            productLineItem: [{ productId: 'quicknotes_premium_lifetime' }],
+            kind: 'androidpublisher#productPurchaseV2',
+            productLineItem: [{ productId: 'quicknotes_premium_lifetime', quantity: 1 }],
             purchaseStateContext: {
-              purchaseState: 'PURCHASED',
-              purchaseCompletionTime: '2026-10-24T12:00:00Z'
+              purchaseState: 'PURCHASED'
             },
+            purchaseCompletionTime: '2026-10-24T12:00:00Z',
             acknowledgementState: 'ACKNOWLEDGEMENT_STATE_ACKNOWLEDGED'
           };
           return new Response(JSON.stringify(activePayload), {
@@ -455,12 +484,12 @@ describe('Worker HTTP Integration Tests (Production Pipeline)', () => {
         } else {
           // Pre-check recheck detects cancellation
           const cancelledPayload: ProductPurchaseV2 = {
-            packageName: 'com.quicknotes.byhmnth',
-            productLineItem: [{ productId: 'quicknotes_premium_lifetime' }],
+            kind: 'androidpublisher#productPurchaseV2',
+            productLineItem: [{ productId: 'quicknotes_premium_lifetime', quantity: 1 }],
             purchaseStateContext: {
-              purchaseState: 'CANCELLED',
-              purchaseCompletionTime: '2026-10-24T12:00:00Z'
+              purchaseState: 'CANCELLED'
             },
+            purchaseCompletionTime: '2026-10-24T12:00:00Z',
             acknowledgementState: 'ACKNOWLEDGEMENT_STATE_ACKNOWLEDGED'
           };
           return new Response(JSON.stringify(cancelledPayload), {
@@ -523,12 +552,14 @@ describe('Worker HTTP Integration Tests (Production Pipeline)', () => {
       }
       if (urlStr.includes('/purchases/productsv2/tokens/')) {
         const payload: ProductPurchaseV2 = {
-          packageName: 'com.quicknotes.byhmnth',
-          productLineItem: [{ productId: 'quicknotes_premium_lifetime' }],
+          kind: 'androidpublisher#productPurchaseV2',
+          orderId: 'GPA.0000-1111-2222-33333',
+          productLineItem: [{ productId: 'quicknotes_premium_lifetime', quantity: 1 }],
           purchaseStateContext: {
-            purchaseState: 'PURCHASED',
-            purchaseCompletionTime: '2026-10-24T12:00:00Z'
+            purchaseState: 'PURCHASED'
           },
+          purchaseCompletionTime: '2026-10-24T12:00:00Z',
+          testPurchaseContext: { item: 'test' },
           acknowledgementState: 'ACKNOWLEDGEMENT_STATE_ACKNOWLEDGED'
         };
         return new Response(JSON.stringify(payload), {
@@ -617,5 +648,305 @@ describe('Worker HTTP Integration Tests (Production Pipeline)', () => {
     assert.strictEqual((await verifyJwsCompact('invalid.jwt.token.extra', testPublicKey)).isValid, false);
     assert.strictEqual((await verifyJwsCompact('only-one-part', testPublicKey)).isValid, false);
     assert.strictEqual((await verifyJwsCompact('', testPublicKey)).isValid, false);
+  });
+
+  it('Test E: Unacknowledged realistic test purchase triggers inline ack, stores purchase_time_ms, and issues lease', async () => {
+    let ackCalled = false;
+    const expectedCompletionTime = '2026-12-08T08:50:49Z';
+
+    globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+      const urlStr = String(input);
+      if (urlStr.includes('oauth2.googleapis.com/token')) {
+        return new Response(JSON.stringify({ access_token: 'mock_sa_token', expires_in: 3600 }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' }
+        });
+      }
+      if (urlStr.includes('/purchases/productsv2/tokens/')) {
+        const payload: ProductPurchaseV2 = {
+          kind: 'androidpublisher#productPurchaseV2',
+          orderId: 'GPA.1234-5678-9012-34567',
+          productLineItem: [{ productId: 'quicknotes_premium_lifetime', quantity: 1 }],
+          purchaseStateContext: { purchaseState: 'PURCHASED' },
+          purchaseCompletionTime: expectedCompletionTime,
+          testPurchaseContext: { item: 'test' },
+          regionCode: 'IN',
+          acknowledgementState: 'ACKNOWLEDGEMENT_STATE_PENDING'
+        };
+        return new Response(JSON.stringify(payload), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' }
+        });
+      }
+      if (urlStr.includes(':acknowledge') && init?.method === 'POST') {
+        ackCalled = true;
+        return new Response(null, { status: 204 });
+      }
+      return new Response('Not Found', { status: 404 });
+    };
+
+    const req = new Request('https://worker.local/verify-purchase', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        purchase_token: 'realistic_test_purchase_token_unack',
+        package_name: 'com.quicknotes.byhmnth',
+        product_id: 'quicknotes_premium_lifetime',
+        client_version: 10,
+        supported_key_versions: ['v1']
+      })
+    });
+
+    const resp = await worker.fetch(req, testEnv, {} as any);
+    assert.strictEqual(resp.status, 200);
+    assert.strictEqual(ackCalled, true, 'Inline acknowledge endpoint must be called for PENDING ack');
+
+    const body = (await resp.json()) as any;
+    assert.strictEqual(body.status, 'ACTIVE');
+    assert.ok(body.lease_token);
+    const verification = await verifyJwsCompact(body.lease_token, testPublicKey);
+    assert.strictEqual(verification.isValid, true);
+
+    const rows = Array.from(mockDb.rows.values());
+    assert.strictEqual(rows.length, 1);
+    assert.strictEqual(rows[0].status, 'ACTIVE');
+    assert.strictEqual(rows[0].acknowledgement_state, 'ACKNOWLEDGED');
+    assert.strictEqual(rows[0].encrypted_token, null);
+    assert.strictEqual(rows[0].purchase_time_ms, Date.parse(expectedCompletionTime));
+  });
+
+  it('Test F: Wrong product, malformed ProductPurchaseV2, PENDING payment, and upstream errors fail safely without leaking tokens', async () => {
+    const capturedLogs: string[] = [];
+    const origConsoleError = console.error;
+    console.error = (...args: any[]) => {
+      capturedLogs.push(args.map(a => (typeof a === 'string' ? a : JSON.stringify(a))).join(' '));
+    };
+
+    try {
+      const secretToken = 'super_secret_purchase_token_do_not_log';
+
+      // F1: Wrong product in Google productLineItem -> HTTP 502
+      globalThis.fetch = async (input: RequestInfo | URL): Promise<Response> => {
+        const urlStr = String(input);
+        if (urlStr.includes('oauth2.googleapis.com/token')) {
+          return new Response(JSON.stringify({ access_token: 'mock_sa_secret_token', expires_in: 3600 }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' }
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            kind: 'androidpublisher#productPurchaseV2',
+            productLineItem: [{ productId: 'other_sku' }],
+            purchaseStateContext: { purchaseState: 'PURCHASED' }
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      };
+
+      const wrongSkuResp = await worker.fetch(
+        new Request('https://worker.local/verify-purchase', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            purchase_token: secretToken,
+            package_name: 'com.quicknotes.byhmnth',
+            product_id: 'quicknotes_premium_lifetime'
+          })
+        }),
+        testEnv,
+        {} as any
+      );
+      assert.strictEqual(wrongSkuResp.status, 502);
+      assert.strictEqual(mockDb.rows.size, 0);
+
+      // F2: Malformed ProductPurchaseV2 (missing purchaseStateContext) -> HTTP 502
+      globalThis.fetch = async (input: RequestInfo | URL): Promise<Response> => {
+        const urlStr = String(input);
+        if (urlStr.includes('oauth2.googleapis.com/token')) {
+          return new Response(JSON.stringify({ access_token: 'mock_sa_secret_token', expires_in: 3600 }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' }
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            kind: 'androidpublisher#productPurchaseV2',
+            productLineItem: [{ productId: 'quicknotes_premium_lifetime' }]
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      };
+      const malformedResp = await worker.fetch(
+        new Request('https://worker.local/verify-purchase', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            purchase_token: secretToken,
+            package_name: 'com.quicknotes.byhmnth',
+            product_id: 'quicknotes_premium_lifetime'
+          })
+        }),
+        testEnv,
+        {} as any
+      );
+      assert.strictEqual(malformedResp.status, 502);
+      assert.strictEqual(mockDb.rows.size, 0);
+
+      // F3: PENDING payment -> HTTP 200 PENDING, no D1 write, no lease
+      globalThis.fetch = async (input: RequestInfo | URL): Promise<Response> => {
+        const urlStr = String(input);
+        if (urlStr.includes('oauth2.googleapis.com/token')) {
+          return new Response(JSON.stringify({ access_token: 'mock_sa_secret_token', expires_in: 3600 }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' }
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            kind: 'androidpublisher#productPurchaseV2',
+            productLineItem: [{ productId: 'quicknotes_premium_lifetime' }],
+            purchaseStateContext: { purchaseState: 'PENDING' },
+            acknowledgementState: 'ACKNOWLEDGEMENT_STATE_PENDING'
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      };
+      const pendingResp = await worker.fetch(
+        new Request('https://worker.local/verify-purchase', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            purchase_token: secretToken,
+            package_name: 'com.quicknotes.byhmnth',
+            product_id: 'quicknotes_premium_lifetime'
+          })
+        }),
+        testEnv,
+        {} as any
+      );
+      assert.strictEqual(pendingResp.status, 200);
+      const pendingBody = (await pendingResp.json()) as any;
+      assert.strictEqual(pendingBody.status, 'PENDING');
+      assert.strictEqual(pendingBody.lease_token, undefined);
+      assert.strictEqual(mockDb.rows.size, 0);
+
+      // F4: Upstream Play API 403 Permission Denied -> HTTP 502, sanitized log & response
+      globalThis.fetch = async (input: RequestInfo | URL): Promise<Response> => {
+        const urlStr = String(input);
+        if (urlStr.includes('oauth2.googleapis.com/token')) {
+          return new Response(JSON.stringify({ access_token: 'mock_sa_secret_token', expires_in: 3600 }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' }
+          });
+        }
+        return new Response('Insufficient permissions for test-sa@quicknotes-project.iam.gserviceaccount.com', {
+          status: 403
+        });
+      };
+      const upstream403Resp = await worker.fetch(
+        new Request('https://worker.local/verify-purchase', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            purchase_token: secretToken,
+            package_name: 'com.quicknotes.byhmnth',
+            product_id: 'quicknotes_premium_lifetime'
+          })
+        }),
+        testEnv,
+        {} as any
+      );
+      assert.strictEqual(upstream403Resp.status, 502);
+      const upstream403Body = (await upstream403Resp.json()) as any;
+      assert.strictEqual(upstream403Body.error, 'UPSTREAM_LOOKUP_FAILED');
+      assert.strictEqual(upstream403Body.status, 403);
+      assert.strictEqual(upstream403Body.details, undefined, 'Raw upstream text must not leak to clients');
+
+      const combinedLogs = capturedLogs.join('\n');
+      assert.ok(!combinedLogs.includes(secretToken), 'Logs must never expose purchase tokens');
+      assert.ok(!combinedLogs.includes('mock_sa_secret_token'), 'Logs must never expose OAuth access tokens');
+      assert.ok(!combinedLogs.includes('iam.gserviceaccount.com'), 'Logs must never expose service account emails');
+    } finally {
+      console.error = origConsoleError;
+    }
+  });
+
+  it('Test G: Cron processAckQueue evaluates realistic ProductPurchaseV2 without packageName', async () => {
+    const rawToken = 'cron_pending_ack_token';
+    const tokenHash = await sha256Hex(rawToken);
+    const completionTime = '2026-12-08T09:00:00Z';
+
+    const { encryptToken } = await import('../src/crypto');
+    const encrypted = await encryptToken(rawToken, 'v1', testEnv.TOKEN_ENCRYPTION_KEYRING);
+
+    // Seed an ACTIVE + PENDING ack row eligible for cron claim
+    mockDb.rows.set(tokenHash, {
+      token_hash: tokenHash,
+      encrypted_token: encrypted,
+      key_version: 'v1',
+      product_id: 'quicknotes_premium_lifetime',
+      package_name: 'com.quicknotes.byhmnth',
+      status: 'ACTIVE',
+      revocation_reason: null,
+      acknowledgement_state: 'PENDING',
+      ack_attempt_count: 0,
+      next_ack_attempt_at: Date.now() - 1000,
+      ack_claim_expires_at: null,
+      last_ack_failure_reason: null,
+      last_check_status: 'PENDING',
+      purchase_time_ms: null,
+      state_version: 1,
+      created_at_ms: Date.now() - 60000,
+      updated_at_ms: Date.now() - 60000
+    });
+
+    // Wire MockD1Database.prepare to support claimCandidateRows SELECT + stats query
+    const origPrepare = mockDb.prepare.bind(mockDb);
+    mockDb.prepare = (query: string) => {
+      const stmt = origPrepare(query);
+      if (query.includes('COUNT(*) as queue_depth')) {
+        stmt.first = async <T>() =>
+          ({
+            queue_depth: 0,
+            oldest_purchase_time: null,
+            oldest_created_at: null,
+            missing_time_count: 0
+          }) as unknown as T;
+      }
+      return stmt;
+    };
+
+    globalThis.fetch = async (input: RequestInfo | URL): Promise<Response> => {
+      const urlStr = String(input);
+      if (urlStr.includes('oauth2.googleapis.com/token')) {
+        return new Response(JSON.stringify({ access_token: 'mock_sa_token', expires_in: 3600 }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' }
+        });
+      }
+      if (urlStr.includes('/purchases/productsv2/tokens/')) {
+        const payload: ProductPurchaseV2 = {
+          kind: 'androidpublisher#productPurchaseV2',
+          productLineItem: [{ productId: 'quicknotes_premium_lifetime', quantity: 1 }],
+          purchaseStateContext: { purchaseState: 'PURCHASED' },
+          purchaseCompletionTime: completionTime,
+          acknowledgementState: 'ACKNOWLEDGEMENT_STATE_ACKNOWLEDGED'
+        };
+        return new Response(JSON.stringify(payload), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' }
+        });
+      }
+      return new Response('Not Found', { status: 404 });
+    };
+
+    const stats = await processAckQueue(testEnv);
+    assert.strictEqual(stats.claimedCount, 1);
+    assert.strictEqual(stats.successCount, 1);
+    const updatedRow = mockDb.rows.get(tokenHash)!;
+    assert.strictEqual(updatedRow.acknowledgement_state, 'ACKNOWLEDGED');
+    assert.strictEqual(updatedRow.encrypted_token, null);
+    assert.strictEqual(updatedRow.purchase_time_ms, Date.parse(completionTime));
   });
 });

@@ -3,46 +3,82 @@
 
 import {
   EvaluatedValidationResult,
-  ProductPurchaseV2
+  ProductPurchaseV2,
+  VoidedPurchasesListResponse
 } from './types';
 import { bytesToBase64Url, stringToBytes } from './crypto';
 
+const DEFAULT_FETCH_TIMEOUT_MS = 10_000;
+const VOIDED_PURCHASES_MAX_RETRIES = 2;
+const VOIDED_PURCHASES_RETRY_BASE_MS = 250;
+
+export async function fetchWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs: number = DEFAULT_FETCH_TIMEOUT_MS
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(new Error('FETCH_TIMEOUT')), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 // In-memory token cache within the isolate
 let cachedAccessToken: { token: string; expiresAtMs: number } | null = null;
+
+function indeterminateResult(
+  rawPurchaseState: string,
+  rawAckState: string,
+  error: string
+): EvaluatedValidationResult {
+  return {
+    purchaseState: 'INDETERMINATE',
+    acknowledgementState: 'UNSPECIFIED',
+    rawPurchaseState,
+    rawAckState,
+    purchaseCompletionTimeMs: null,
+    error
+  };
+}
 
 export function evaluateGooglePlayResponse(
   data: ProductPurchaseV2,
   expectedPackage: string,
   expectedSku: string
 ): EvaluatedValidationResult {
-  // 1. Package Name Validation
-  if (!data.packageName || data.packageName !== expectedPackage) {
-    return {
-      purchaseState: 'INDETERMINATE',
-      acknowledgementState: 'UNSPECIFIED',
-      rawPurchaseState: 'INVALID_PACKAGE',
-      rawAckState: 'INVALID_PACKAGE',
-      purchaseCompletionTimeMs: null,
-      error: 'PACKAGE_NAME_MISMATCH'
-    };
+  // 0. Object structure and resource kind validation (Fail-Closed)
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    return indeterminateResult('MALFORMED_RESPONSE', 'MALFORMED_RESPONSE', 'MALFORMED_RESPONSE');
+  }
+
+  if (data.kind !== undefined && data.kind !== 'androidpublisher#productPurchaseV2') {
+    return indeterminateResult('UNEXPECTED_KIND', 'UNEXPECTED_KIND', 'UNEXPECTED_RESOURCE_KIND');
+  }
+
+  // 1. Optional Package Name Defense-in-Depth
+  // Real Google Play ProductPurchaseV2 responses omit packageName because package binding
+  // is enforced by the API request path parameter; reject only explicit mismatches.
+  if (data.packageName !== undefined && data.packageName !== expectedPackage) {
+    return indeterminateResult('INVALID_PACKAGE', 'INVALID_PACKAGE', 'PACKAGE_NAME_MISMATCH');
   }
 
   // 2. Line Item & SKU Validation
-  const hasValidSku = data.productLineItem?.some(item => item.productId === expectedSku);
+  const hasValidSku =
+    Array.isArray(data.productLineItem) &&
+    data.productLineItem.some(
+      item => item !== null && typeof item === 'object' && item.productId === expectedSku
+    );
   if (!hasValidSku) {
-    return {
-      purchaseState: 'INDETERMINATE',
-      acknowledgementState: 'UNSPECIFIED',
-      rawPurchaseState: 'SKU_MISMATCH',
-      rawAckState: 'SKU_MISMATCH',
-      purchaseCompletionTimeMs: null,
-      error: 'PRODUCT_ID_NOT_FOUND'
-    };
+    return indeterminateResult('SKU_MISMATCH', 'SKU_MISMATCH', 'PRODUCT_ID_NOT_FOUND');
   }
 
   // 3. Purchase State Evaluation (Fail-Closed)
   const rawPurchase = data.purchaseStateContext?.purchaseState ?? 'MISSING';
   let evaluatedPurchase: EvaluatedValidationResult['purchaseState'];
+  let error: string | undefined;
   switch (rawPurchase) {
     case 'PURCHASED':
       evaluatedPurchase = 'PURCHASED';
@@ -56,6 +92,7 @@ export function evaluateGooglePlayResponse(
     default:
       // Unknown enum or PURCHASE_STATE_UNSPECIFIED: Indeterminate; never assume cancellation
       evaluatedPurchase = 'INDETERMINATE';
+      error = rawPurchase === 'MISSING' ? 'PURCHASE_STATE_MISSING' : 'UNRECOGNIZED_PURCHASE_STATE';
       break;
   }
 
@@ -75,9 +112,10 @@ export function evaluateGooglePlayResponse(
       break;
   }
 
-  // 5. Parse purchaseCompletionTime (RFC 3339 string to Unix ms)
+  // 5. Parse top-level purchaseCompletionTime (RFC 3339 string to Unix ms)
   let completionTimeMs: number | null = null;
-  const rawTime = data.purchaseStateContext?.purchaseCompletionTime;
+  const rawTime =
+    typeof data.purchaseCompletionTime === 'string' ? data.purchaseCompletionTime : undefined;
   if (rawTime) {
     const parsed = Date.parse(rawTime);
     if (!isNaN(parsed)) {
@@ -85,12 +123,18 @@ export function evaluateGooglePlayResponse(
     }
   }
 
+  const orderId = typeof data.orderId === 'string' && data.orderId.trim().length > 0
+    ? data.orderId.trim()
+    : null;
+
   return {
     purchaseState: evaluatedPurchase,
     acknowledgementState: evaluatedAck,
     rawPurchaseState: String(rawPurchase),
     rawAckState: String(rawAck),
-    purchaseCompletionTimeMs: completionTimeMs
+    purchaseCompletionTimeMs: completionTimeMs,
+    orderId,
+    ...(error !== undefined ? { error } : {})
   };
 }
 
@@ -195,6 +239,149 @@ export async function fetchProductPurchaseV2(
   } catch (err: any) {
     return { status: 502, errorText: String(err?.message ?? err) };
   }
+}
+
+export interface ListVoidedPurchasesParams {
+  packageName: string;
+  accessToken: string;
+  startTimeMs?: number;
+  endTimeMs?: number;
+  maxResults?: number;
+  continuationToken?: string;
+  type?: number; // 0 = in-app one-time products only (default)
+  includeQuantityBasedPartialRefund?: boolean;
+  timeoutMs?: number;
+  maxRetries?: number;
+  sleepFn?: (ms: number) => Promise<void>;
+}
+
+export interface ListVoidedPurchasesResult {
+  status: number;
+  data?: VoidedPurchasesListResponse;
+  errorCode?: string;
+  errorText?: string;
+}
+
+function classifyHttpError(status: number): string {
+  if (status === 401) return 'HTTP_401';
+  if (status === 403) return 'HTTP_403';
+  if (status === 429) return 'HTTP_429';
+  if (status === 400) return 'HTTP_400';
+  if (status >= 500 && status <= 599) return `HTTP_${status}`;
+  return `HTTP_${status}`;
+}
+
+export async function listVoidedPurchases(
+  params: ListVoidedPurchasesParams
+): Promise<ListVoidedPurchasesResult> {
+  const {
+    packageName,
+    accessToken,
+    startTimeMs,
+    endTimeMs,
+    maxResults = 100,
+    continuationToken,
+    type = 0,
+    includeQuantityBasedPartialRefund = false,
+    timeoutMs = DEFAULT_FETCH_TIMEOUT_MS,
+    maxRetries = VOIDED_PURCHASES_MAX_RETRIES,
+    sleepFn = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
+  } = params;
+
+  const query = new URLSearchParams();
+  query.set('maxResults', String(Math.max(1, Math.min(1000, Math.floor(maxResults)))));
+  query.set('type', String(type));
+  query.set('includeQuantityBasedPartialRefund', includeQuantityBasedPartialRefund ? 'true' : 'false');
+
+  // Google Play API rule: when a continuation token is provided, startTime and endTime
+  // are ignored by the API and must not be reused.
+  if (continuationToken) {
+    query.set('token', continuationToken);
+  } else {
+    if (startTimeMs !== undefined) {
+      query.set('startTime', String(Math.floor(startTimeMs)));
+    }
+    if (endTimeMs !== undefined) {
+      query.set('endTime', String(Math.floor(endTimeMs)));
+    }
+  }
+
+  const url = `https://androidpublisher.googleapis.com/androidpublisher/v3/applications/${encodeURIComponent(
+    packageName
+  )}/purchases/voidedpurchases?${query.toString()}`;
+
+  let lastResult: ListVoidedPurchasesResult = {
+    status: 502,
+    errorCode: 'NETWORK_ERROR',
+    errorText: 'No attempts executed'
+  };
+
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      const resp = await fetchWithTimeout(
+        url,
+        {
+          method: 'GET',
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+            Accept: 'application/json'
+          }
+        },
+        timeoutMs
+      );
+
+      if (resp.status === 200) {
+        const parsed: unknown = await resp.json();
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          return {
+            status: 502,
+            errorCode: 'MALFORMED_RESPONSE',
+            errorText: 'Voided purchases response is not a JSON object'
+          };
+        }
+        const data = parsed as VoidedPurchasesListResponse;
+        if (data.voidedPurchases !== undefined && !Array.isArray(data.voidedPurchases)) {
+          return {
+            status: 502,
+            errorCode: 'MALFORMED_RESPONSE',
+            errorText: 'voidedPurchases field is not an array'
+          };
+        }
+        return { status: 200, data };
+      }
+
+      const errorText = await resp.text();
+      const errorCode = classifyHttpError(resp.status);
+      lastResult = { status: resp.status, errorCode, errorText: errorText.slice(0, 200) };
+
+      // Retry only transient failures: 429 or 5xx
+      const isTransient = resp.status === 429 || (resp.status >= 500 && resp.status <= 599);
+      if (!isTransient || attempt === maxRetries) {
+        return lastResult;
+      }
+
+      const delayMs = VOIDED_PURCHASES_RETRY_BASE_MS * Math.pow(2, attempt);
+      await sleepFn(delayMs);
+    } catch (err: any) {
+      const msg = String(err?.message ?? err);
+      const isTimeout =
+        err?.name === 'AbortError' || msg.includes('FETCH_TIMEOUT') || msg.toLowerCase().includes('timeout');
+      lastResult = {
+        status: isTimeout ? 504 : 502,
+        errorCode: isTimeout ? 'TIMEOUT' : 'NETWORK_ERROR',
+        errorText: msg.slice(0, 200)
+      };
+
+      if (attempt === maxRetries) {
+        return lastResult;
+      }
+
+      const delayMs = VOIDED_PURCHASES_RETRY_BASE_MS * Math.pow(2, attempt);
+      await sleepFn(delayMs);
+    }
+  }
+
+  return lastResult;
 }
 
 export async function acknowledgePurchase(
