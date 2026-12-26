@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:google_fonts/google_fonts.dart';
@@ -8,8 +9,10 @@ import 'package:quick_notes/models/note.dart';
 import 'package:quick_notes/models/task_item.dart';
 import 'package:quick_notes/models/task_status.dart';
 import 'package:quick_notes/providers/notes_provider.dart';
+import 'package:quick_notes/providers/settings_provider.dart';
 import 'package:quick_notes/providers/tasks_provider.dart';
 import 'package:quick_notes/repositories/tasks_repository.dart';
+import 'package:quick_notes/services/backup/backup_operation_lock.dart';
 import 'package:quick_notes/services/task_engine.dart';
 import 'package:quick_notes/services/clock_service.dart';
 import 'package:quick_notes/services/reminder_scheduler.dart';
@@ -17,6 +20,83 @@ import 'package:quick_notes/services/deep_link_coordinator.dart';
 import 'package:quick_notes/views/screens/home_screen.dart';
 import 'package:quick_notes/views/screens/create_task_screen.dart';
 import 'package:quick_notes/views/screens/note_editor_screen.dart';
+
+/// In-memory BackupOperationLock fake that avoids real dart:io file locking
+/// and process-wide singleton serialization across widget-test FakeAsync zones
+/// while reproducing same-isolate foreground mutation ref-counting semantics.
+class _FakeBackupOperationLock extends Fake implements BackupOperationLock {
+  static bool _isForegroundMutation(String? op) =>
+      op == BackupOperationLock.taskMutationOperation ||
+      op == BackupOperationLock.noteMutationOperation;
+
+  bool _isLocked = false;
+  String? _currentOperation;
+  int _foregroundMutationRefCount = 0;
+
+  void reset() {
+    _isLocked = false;
+    _currentOperation = null;
+    _foregroundMutationRefCount = 0;
+  }
+
+  @override
+  bool get isLocked => _isLocked;
+
+  @override
+  String? get currentOperation => _currentOperation;
+
+  @override
+  Future<bool> isLockedGlobally({File? lockFile}) async => _isLocked;
+
+  @override
+  bool get hasCustomLockFile => false;
+
+  @override
+  bool get isInRestoreCompletionCallback => false;
+
+  @override
+  Future<bool> acquire({
+    required String operation,
+    required String userId,
+    Duration timeout = const Duration(minutes: 5),
+    SharedPreferences? prefs,
+    File? lockFile,
+    bool skipFileLockInTest = false,
+    bool allowInMemoryFallbackInTest = false,
+  }) async {
+    if (_isLocked) {
+      if (_isForegroundMutation(operation) &&
+          _isForegroundMutation(_currentOperation)) {
+        _foregroundMutationRefCount++;
+        return true;
+      }
+      return false;
+    }
+    _isLocked = true;
+    _currentOperation = operation;
+    _foregroundMutationRefCount = _isForegroundMutation(operation) ? 1 : 0;
+    return true;
+  }
+
+  @override
+  Future<void> release({SharedPreferences? prefs}) async {
+    if (!_isLocked) return;
+    if (_isForegroundMutation(_currentOperation) &&
+        _foregroundMutationRefCount > 1) {
+      _foregroundMutationRefCount--;
+      return;
+    }
+    _isLocked = false;
+    _currentOperation = null;
+    _foregroundMutationRefCount = 0;
+  }
+
+  @override
+  Future<void> runWithRestoreCompletionCallback(
+      Future<void> Function() action) async {
+    await action();
+  }
+}
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -644,9 +724,11 @@ void main() {
   group('DeepLinkCoordinator Phase T14 Task Deep-Link Routing Migration Tests', () {
     late DeepLinkCoordinator coordinator;
     late MockTasksRepository repository;
+    late _FakeBackupOperationLock fakeBackupLock;
     late TaskEngine engine;
     late TasksProvider tasksProvider;
     late NotesProvider notesProvider;
+    late SettingsProvider settingsProvider;
 
     setUpAll(() {
       GoogleFonts.config.allowRuntimeFetching = false;
@@ -658,18 +740,26 @@ void main() {
       coordinator.dispose();
 
       repository = MockTasksRepository();
+      fakeBackupLock = _FakeBackupOperationLock();
       engine = TaskEngine(
         repository: repository,
         clock: const SystemClock(),
         scheduler: LoggingReminderScheduler(),
+        backupLock: fakeBackupLock,
       );
       await engine.initialize();
       tasksProvider = TasksProvider(engine: engine);
       notesProvider = NotesProvider();
+      settingsProvider = SettingsProvider();
     });
 
-    tearDown(() {
+    tearDown(() async {
+      await pumpEventQueue();
       coordinator.dispose();
+      tasksProvider.dispose();
+      notesProvider.dispose();
+      settingsProvider.dispose();
+      fakeBackupLock.reset();
     });
 
     Widget buildTestApp({required Widget initialScreen}) {
@@ -677,6 +767,7 @@ void main() {
         providers: [
           ChangeNotifierProvider<NotesProvider>.value(value: notesProvider),
           ChangeNotifierProvider<TasksProvider>.value(value: tasksProvider),
+          ChangeNotifierProvider<SettingsProvider>.value(value: settingsProvider),
         ],
         child: MaterialApp(
           home: initialScreen,
@@ -935,29 +1026,37 @@ void main() {
   group('Phase T15D — Deep-Link Lifecycle, Overlay Persistence & Intent Replay Tests', () {
     late DeepLinkCoordinator coordinator;
     late MockTasksRepository repository;
+    late _FakeBackupOperationLock fakeBackupLock;
     late TaskEngine engine;
     late TasksProvider tasksProvider;
     late NotesProvider notesProvider;
+    late SettingsProvider settingsProvider;
 
     setUp(() async {
       coordinator = DeepLinkCoordinator.instance;
       coordinator.dispose();
 
       repository = MockTasksRepository();
+      fakeBackupLock = _FakeBackupOperationLock();
       engine = TaskEngine(
         repository: repository,
         clock: const SystemClock(),
         scheduler: LoggingReminderScheduler(),
+        backupLock: fakeBackupLock,
       );
       await engine.initialize();
       tasksProvider = TasksProvider(engine: engine);
       notesProvider = NotesProvider();
+      settingsProvider = SettingsProvider();
     });
 
-    tearDown(() {
+    tearDown(() async {
+      await pumpEventQueue();
       coordinator.dispose();
       tasksProvider.dispose();
       notesProvider.dispose();
+      settingsProvider.dispose();
+      fakeBackupLock.reset();
     });
 
     Widget buildTestApp({Widget? initialScreen}) {
@@ -965,6 +1064,7 @@ void main() {
         providers: [
           ChangeNotifierProvider<TasksProvider>.value(value: tasksProvider),
           ChangeNotifierProvider<NotesProvider>.value(value: notesProvider),
+          ChangeNotifierProvider<SettingsProvider>.value(value: settingsProvider),
         ],
         child: MaterialApp(
           home: initialScreen ?? const Scaffold(body: Text('Initial Screen')),
