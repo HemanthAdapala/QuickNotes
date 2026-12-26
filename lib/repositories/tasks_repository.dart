@@ -20,7 +20,12 @@ abstract class TasksRepository {
   Future<int> generateUniqueNotificationId();
 }
 
-class SqliteTasksRepository implements TasksRepository {
+abstract class ReservedNotificationIdRepository {
+  Future<Set<int>> getReservedNotificationIds();
+}
+
+class SqliteTasksRepository
+    implements TasksRepository, ReservedNotificationIdRepository {
   final DatabaseService _dbService;
 
   SqliteTasksRepository({DatabaseService? dbService})
@@ -382,5 +387,15 @@ class SqliteTasksRepository implements TasksRepository {
   @override
   Future<int> generateUniqueNotificationId() async {
     return await _dbService.generateUniqueNotificationId();
+  }
+
+  @override
+  Future<Set<int>> getReservedNotificationIds() async {
+    final uid = _resolveActiveUserId();
+    final all = await _dbService.getAllTasks();
+    return all
+        .where((t) => (t.userId != uid || t.isDeleted) && t.notificationId > 0)
+        .map((t) => t.notificationId)
+        .toSet();
   }
 }

@@ -2,12 +2,16 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import '../models/task_item.dart';
 import '../models/reminder_mode.dart';
+import '../models/reminder_schedule_result.dart';
 import '../models/task_status.dart';
 import '../models/notification_action.dart';
+import '../models/notification_type.dart';
 import '../services/notification_action_handler.dart';
 import '../models/repeat_rule.dart';
 import '../models/recurrence_rule.dart';
 import '../models/task_engine_state.dart';
+import '../services/backup/backup_operation_lock.dart';
+import '../services/reminder_scheduler.dart';
 import '../services/task_engine.dart';
 import '../repositories/tasks_repository.dart';
 import '../services/session_manager.dart';
@@ -19,6 +23,7 @@ class TasksProvider with ChangeNotifier, WidgetsBindingObserver {
   StreamSubscription? _eventSubscription;
   Future<void>? _initFuture;
   bool _isLoading = false;
+  ReminderPermissionStatus? _lastPermissionStatus;
 
   TasksProvider({TaskEngine? engine, TasksRepository? tasksRepository})
       : _engine = engine ?? TaskEngine(repository: tasksRepository) {
@@ -33,15 +38,75 @@ class TasksProvider with ChangeNotifier, WidgetsBindingObserver {
       if (sessionManager.isInitialized && !sessionManager.isLoggedIn) {
         return;
       }
+      final lock = BackupOperationLock();
+      if (lock.isLocked && !lock.isInRestoreCompletionCallback) {
+        return;
+      }
       refresh();
     }
   }
 
   Future<void> refresh() async {
+    final lock = BackupOperationLock();
+    if (lock.isLocked && !lock.isInRestoreCompletionCallback) {
+      return;
+    }
     await _ensureEngineReady();
     await _engine.reloadFromRepository();
+    await _refreshPermissionStatusSilent();
     _updateWidgetData();
     notifyListeners();
+  }
+
+  Future<void> _refreshPermissionStatusSilent() async {
+    final scheduler = _engine.scheduler;
+    if (scheduler is DetailedReminderScheduler) {
+      try {
+        _lastPermissionStatus = await scheduler.checkPermissionStatus();
+      } catch (_) {}
+    } else {
+      _lastPermissionStatus = const ReminderPermissionStatus(
+        notificationsEnabled: true,
+        exactAlarmsAllowed: true,
+      );
+    }
+  }
+
+  Future<ReminderPermissionStatus> checkReminderPermissions() async {
+    await _refreshPermissionStatusSilent();
+    final status = _lastPermissionStatus ??
+        const ReminderPermissionStatus(
+          notificationsEnabled: true,
+          exactAlarmsAllowed: true,
+        );
+    notifyListeners();
+    return status;
+  }
+
+  Future<bool> requestNotificationPermission() async {
+    final scheduler = _engine.scheduler;
+    if (scheduler is! DetailedReminderScheduler) return true;
+    final granted = await scheduler.requestNotificationPermission();
+    await _refreshPermissionStatusSilent();
+    if (granted && _engine.state == TaskEngineState.ready) {
+      await _engine.reconcileAlarmsWithScheduler();
+      _updateWidgetData();
+    }
+    notifyListeners();
+    return granted;
+  }
+
+  Future<bool> requestExactAlarmPermission() async {
+    final scheduler = _engine.scheduler;
+    if (scheduler is! DetailedReminderScheduler) return true;
+    final granted = await scheduler.requestExactAlarmPermission();
+    await _refreshPermissionStatusSilent();
+    if (granted && _engine.state == TaskEngineState.ready) {
+      await _engine.reconcileAlarmsWithScheduler();
+      _updateWidgetData();
+    }
+    notifyListeners();
+    return granted;
   }
 
   /// Cancels all scheduled task reminder alarms for the active user prior to
@@ -62,7 +127,8 @@ class TasksProvider with ChangeNotifier, WidgetsBindingObserver {
     _initFuture = null;
     _isLoading = false;
     _highlightedTaskId = null;
-    _engine.clearLocalState();
+    _lastPermissionStatus = null;
+    await _engine.clearLocalState();
     await WidgetDataAdapter.instance
         .clearSnapshot()
         .timeout(const Duration(milliseconds: 500), onTimeout: () => false);
@@ -86,6 +152,8 @@ class TasksProvider with ChangeNotifier, WidgetsBindingObserver {
   List<TaskItem> get missedTasks =>
       _engine.tasks.where((t) => t.isMissed).toList();
   bool get isLoading => _isLoading;
+  ReminderPermissionStatus? get lastPermissionStatus => _lastPermissionStatus;
+  ReminderScheduleResult? get lastScheduleResult => _engine.lastScheduleResult;
 
   String? _highlightedTaskId;
   StreamSubscription? _foregroundActionSubscription;
@@ -103,6 +171,7 @@ class TasksProvider with ChangeNotifier, WidgetsBindingObserver {
 
     try {
       await _engine.initialize();
+      await _refreshPermissionStatusSilent();
       await _eventSubscription?.cancel();
       _eventSubscription = _engine.eventStream.listen((_) {
         _updateWidgetData();
@@ -113,6 +182,7 @@ class TasksProvider with ChangeNotifier, WidgetsBindingObserver {
 
       _foregroundActionSubscription ??=
           NotificationActionHandler.foregroundStream.listen((payload) {
+        if (payload.type != NotificationType.task) return;
         if (payload.action == NotificationAction.done) {
           toggleTaskCompletion(payload.taskId);
         } else if (payload.action == NotificationAction.snooze) {
@@ -122,8 +192,9 @@ class TasksProvider with ChangeNotifier, WidgetsBindingObserver {
         }
       });
 
-      final pendingPayload =
-          NotificationActionHandler.consumeLastLaunchedPayload();
+      final pendingPayload = NotificationActionHandler.consumeLastLaunchedPayload(
+        type: NotificationType.task,
+      );
       if (pendingPayload != null) {
         if (pendingPayload.action == NotificationAction.done) {
           toggleTaskCompletion(pendingPayload.taskId);
@@ -157,7 +228,7 @@ class TasksProvider with ChangeNotifier, WidgetsBindingObserver {
     }
   }
 
-  Future<void> addTask({
+  Future<ReminderScheduleResult> addTask({
     required String title,
     String description = '',
     String? folderId,
@@ -193,7 +264,17 @@ class TasksProvider with ChangeNotifier, WidgetsBindingObserver {
         recurrence: recurrence,
         timezone: timezone,
       );
+      final result = _engine.lastScheduleResult ??
+          const ReminderScheduleResult.notRequired();
+      if (result.status != ReminderScheduleStatus.notRequired &&
+          result.status != ReminderScheduleStatus.pastReminderTime) {
+        _lastPermissionStatus = ReminderPermissionStatus(
+          notificationsEnabled: result.notificationsEnabled,
+          exactAlarmsAllowed: result.exactAlarmGranted,
+        );
+      }
       notifyListeners();
+      return result;
     } catch (e) {
       debugPrint('Error adding task in TasksProvider: $e');
       rethrow;
@@ -204,11 +285,21 @@ class TasksProvider with ChangeNotifier, WidgetsBindingObserver {
     await toggleTaskCompletionOnDate(id, DateTime.now());
   }
 
-  Future<void> updateTask(TaskItem updatedTask) async {
+  Future<ReminderScheduleResult> updateTask(TaskItem updatedTask) async {
     await _ensureEngineReady();
     try {
       await _engine.updateTask(updatedTask);
+      final result = _engine.lastScheduleResult ??
+          const ReminderScheduleResult.notRequired();
+      if (result.status != ReminderScheduleStatus.notRequired &&
+          result.status != ReminderScheduleStatus.pastReminderTime) {
+        _lastPermissionStatus = ReminderPermissionStatus(
+          notificationsEnabled: result.notificationsEnabled,
+          exactAlarmsAllowed: result.exactAlarmGranted,
+        );
+      }
       notifyListeners();
+      return result;
     } catch (e) {
       debugPrint('Error updating task in TasksProvider: $e');
       rethrow;

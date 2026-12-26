@@ -7,13 +7,16 @@ import 'package:provider/provider.dart';
 import 'package:intl/intl.dart';
 
 import '../../models/task_item.dart';
+import '../../models/task_status.dart';
 import '../../models/recurrence_rule.dart';
 import '../../models/reminder_mode.dart';
+import '../../models/reminder_schedule_result.dart';
 import '../../models/repeat_rule.dart';
 import '../../providers/tasks_provider.dart';
 import '../widgets/tactile_button.dart';
 import '../widgets/app_header_bar.dart';
 import '../widgets/quick_notes_liquid_glass_back_button.dart';
+import '../widgets/reminder_permission_banner.dart';
 
 /// ─────────────────────────────────────────────────────────────────────────────
 /// TaskEditorScreen
@@ -55,7 +58,8 @@ class CreateTaskScreen extends TaskEditorScreen {
   });
 }
 
-class _TaskEditorScreenState extends State<TaskEditorScreen> {
+class _TaskEditorScreenState extends State<TaskEditorScreen>
+    with WidgetsBindingObserver {
   final TextEditingController _titleController = TextEditingController();
   final TextEditingController _descriptionController = TextEditingController();
 
@@ -65,12 +69,15 @@ class _TaskEditorScreenState extends State<TaskEditorScreen> {
   String _selectedPriority = 'None'; // 'High', 'Medium', 'Low', 'None'
   RecurrenceType? _selectedRecurrence; // null = Never, daily, weekly, monthly
   bool _showPriorityPicker = false;
+  bool _isSaving = false;
   late bool _reminderEnabled;
   late ReminderMode _selectedReminderMode;
+  ReminderPermissionStatus? _permissionStatus;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     if (widget.taskToEdit != null) {
       final task = widget.taskToEdit!;
       _titleController.text = task.title;
@@ -97,10 +104,33 @@ class _TaskEditorScreenState extends State<TaskEditorScreen> {
       _selectedReminderMode = ReminderMode.notification;
       _reminderEnabled = true;
     }
+    _refreshPermissionStatus();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _refreshPermissionStatus();
+    }
+  }
+
+  Future<void> _refreshPermissionStatus() async {
+    try {
+      final tasksProvider = Provider.of<TasksProvider>(context, listen: false);
+      final status = await tasksProvider.checkReminderPermissions();
+      if (mounted) {
+        setState(() {
+          _permissionStatus = status;
+        });
+      }
+    } catch (_) {
+      // Provider not present in isolated widget tests
+    }
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _titleController.dispose();
     _descriptionController.dispose();
     super.dispose();
@@ -176,6 +206,7 @@ class _TaskEditorScreenState extends State<TaskEditorScreen> {
 
   // Save Task
   Future<void> _saveTask() async {
+    if (_isSaving) return;
     final String title = _titleController.text.trim();
     if (title.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -188,7 +219,10 @@ class _TaskEditorScreenState extends State<TaskEditorScreen> {
       return;
     }
 
+    _isSaving = true;
     final tasksProvider = Provider.of<TasksProvider>(context, listen: false);
+    final messenger = ScaffoldMessenger.of(context);
+    final navigator = Navigator.of(context);
     final String description = _descriptionController.text.trim();
 
     final DateTime dueDateTime = DateTime(
@@ -212,78 +246,63 @@ class _TaskEditorScreenState extends State<TaskEditorScreen> {
 
     final isEditing = widget.taskToEdit != null;
 
-    if (isEditing) {
-      final updated = widget.taskToEdit!.copyWith(
-        title: title,
-        description: description,
-        dueDate: dueDateTime,
-        reminderTime: reminderDateTime,
-        reminderEnabled: isReminderActive,
-        reminderMode: _selectedReminderMode,
-        priority: _selectedPriority,
-        repeatRule: repeatRule,
-        isRecurring: _selectedRecurrence != null,
-        recurrence: recurrenceRule,
-        clearRecurrence: _selectedRecurrence == null,
-        clearReminderTime: !isReminderActive,
-        updatedAt: DateTime.now(),
-      );
-      await tasksProvider.updateTask(updated);
-    } else {
-      await tasksProvider.addTask(
-        title: title,
-        description: description,
-        dueDate: dueDateTime,
-        priority: _selectedPriority,
-        reminderTime: reminderDateTime,
-        reminderEnabled: isReminderActive,
-        reminderMode: _selectedReminderMode,
-        repeatRule: repeatRule,
-        isRecurring: _selectedRecurrence != null,
-        recurrence: recurrenceRule,
-      );
-    }
-
-    HapticFeedback.mediumImpact();
-    if (mounted) {
-      final String toastMsg;
-      final now = DateTime.now();
-      final localDue = dueDateTime.toLocal();
-      final todayStart = DateTime(now.year, now.month, now.day);
-      final dueStart = DateTime(localDue.year, localDue.month, localDue.day);
-      final verb = isEditing ? 'updated' : 'saved';
-
-      if (dueStart.isBefore(todayStart)) {
-        toastMsg = '🎉 Task $verb in Missed Tasks';
-      } else if (dueStart.isAtSameMomentAs(todayStart)) {
-        toastMsg = "🎉 Task $verb in Today's Tasks";
+    try {
+      final ReminderScheduleResult scheduleResult;
+      if (isEditing) {
+        final baseTask = widget.taskToEdit!;
+        final TaskStatus nextStatus = isReminderActive
+            ? (baseTask.completed ? baseTask.status : TaskStatus.scheduled)
+            : (baseTask.status == TaskStatus.scheduled
+                ? TaskStatus.waiting
+                : baseTask.status);
+        final updated = baseTask.copyWith(
+          title: title,
+          description: description,
+          dueDate: dueDateTime,
+          status: nextStatus,
+          reminderTime: reminderDateTime,
+          reminderEnabled: isReminderActive,
+          reminderMode: _selectedReminderMode,
+          priority: _selectedPriority,
+          repeatRule: repeatRule,
+          isRecurring: _selectedRecurrence != null,
+          recurrence: recurrenceRule,
+          clearRecurrence: _selectedRecurrence == null,
+          clearReminderTime: !isReminderActive,
+          updatedAt: DateTime.now(),
+        );
+        scheduleResult = await tasksProvider.updateTask(updated);
       } else {
-        final diffDays = dueStart.difference(todayStart).inDays;
-        if (diffDays <= 7) {
-          toastMsg = '🎉 Task $verb in Weekly Tasks';
-        } else {
-          toastMsg = '🎉 Task $verb in Monthly Tasks';
-        }
+        scheduleResult = await tasksProvider.addTask(
+          title: title,
+          description: description,
+          dueDate: dueDateTime,
+          priority: _selectedPriority,
+          reminderTime: reminderDateTime,
+          reminderEnabled: isReminderActive,
+          reminderMode: _selectedReminderMode,
+          repeatRule: repeatRule,
+          isRecurring: _selectedRecurrence != null,
+          recurrence: recurrenceRule,
+        );
       }
 
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            toastMsg,
-            style: GoogleFonts.inter(
-              color: Colors.white,
-              fontWeight: FontWeight.w500,
-            ),
+      HapticFeedback.mediumImpact();
+      if (mounted) {
+        messenger.showSnackBar(
+          buildTaskSaveOutcomeSnackBar(
+            dueDateTime: dueDateTime,
+            isEditing: isEditing,
+            scheduleResult: scheduleResult,
+            tasksProvider: tasksProvider,
           ),
-          backgroundColor: const Color(0xFF0088FF),
-          behavior: SnackBarBehavior.floating,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(20),
-          ),
-          duration: const Duration(seconds: 2),
-        ),
-      );
-      Navigator.pop(context);
+        );
+        navigator.pop();
+      }
+    } finally {
+      if (mounted) {
+        _isSaving = false;
+      }
     }
   }
 
@@ -943,6 +962,34 @@ class _TaskEditorScreenState extends State<TaskEditorScreen> {
                                           ],
                                         ),
                                       ),
+                                      if (_selectedReminderMode !=
+                                              ReminderMode.off &&
+                                          _permissionStatus != null)
+                                        ReminderPermissionBanner(
+                                          permissionStatus: _permissionStatus!,
+                                          onGrantExactAlarm: () async {
+                                            try {
+                                              final tasksProvider =
+                                                  Provider.of<TasksProvider>(
+                                                      context,
+                                                      listen: false);
+                                              await tasksProvider
+                                                  .requestExactAlarmPermission();
+                                              await _refreshPermissionStatus();
+                                            } catch (_) {}
+                                          },
+                                          onGrantNotifications: () async {
+                                            try {
+                                              final tasksProvider =
+                                                  Provider.of<TasksProvider>(
+                                                      context,
+                                                      listen: false);
+                                              await tasksProvider
+                                                  .requestNotificationPermission();
+                                              await _refreshPermissionStatus();
+                                            } catch (_) {}
+                                          },
+                                        ),
                                     ],
                                   ),
                                 ),
@@ -1256,6 +1303,9 @@ class _TaskEditorScreenState extends State<TaskEditorScreen> {
             _selectedReminderMode = mode;
             _reminderEnabled = mode != ReminderMode.off;
           });
+          if (mode != ReminderMode.off) {
+            _refreshPermissionStatus();
+          }
         },
         child: AnimatedContainer(
           duration: const Duration(milliseconds: 200),

@@ -26,7 +26,8 @@ extension TaskStatusExtension on TaskStatus {
             newStatus == TaskStatus.cancelled;
 
       case TaskStatus.waiting:
-        return newStatus == TaskStatus.reminderFired ||
+        return newStatus == TaskStatus.scheduled ||
+            newStatus == TaskStatus.reminderFired ||
             newStatus == TaskStatus.completed ||
             newStatus == TaskStatus.missed ||
             newStatus == TaskStatus.cancelled;
@@ -43,8 +44,9 @@ extension TaskStatusExtension on TaskStatus {
             newStatus == TaskStatus.archived;
 
       case TaskStatus.missed:
-        // Transition from missed to waiting is valid only when edited/rescheduled
-        return newStatus == TaskStatus.waiting ||
+        // Transition from missed to waiting/scheduled is valid only when edited/rescheduled
+        return newStatus == TaskStatus.scheduled ||
+            newStatus == TaskStatus.waiting ||
             newStatus == TaskStatus.completed ||
             newStatus == TaskStatus.archived;
 
