@@ -378,7 +378,7 @@ void main() {
     });
 
     test(
-        'A2: notificationTapBackground with Google session recovers from SharedPreferences without touching flutter_secure_storage or permission prompts',
+        'A2: notificationTapBackground with Google session recovers from SharedPreferences, validates secure-storage tokens per CP05, and triggers zero permission prompts',
         () async {
       const userId = 'usr_google_cold_2';
       final task = buildTask(
@@ -417,7 +417,15 @@ void main() {
       );
       expect(SessionManager().activeUserId, userId);
       expect(SessionManager().activeSessionType, SessionType.google);
-      expect(secureStorageCalls, isEmpty);
+      final readKeys = secureStorageCalls
+          .where((c) => c.method == 'read')
+          .map((c) => (c.arguments as Map)['key'])
+          .toList();
+      expect(readKeys, equals(['auth_access_token', 'auth_id_token']));
+      expect(
+        secureStorageCalls.where((c) => c.method != 'read'),
+        isEmpty,
+      );
       expect(
         notificationCalls.where((c) =>
             c.method == 'requestNotificationsPermission' ||

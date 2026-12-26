@@ -1,3 +1,4 @@
+import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
@@ -9,7 +10,76 @@ import 'package:quick_notes/providers/notes_provider.dart';
 import 'package:quick_notes/repositories/folders_repository.dart';
 import 'package:quick_notes/repositories/notes_repository.dart';
 import 'package:quick_notes/premium/premium.dart';
+import 'package:quick_notes/services/backup/backup_operation_lock.dart';
 import 'package:quick_notes/views/screens/folder_management_screen.dart';
+
+/// In-memory BackupOperationLock fake that avoids real dart:io file locking
+/// inside widget-test FakeAsync zones while reproducing same-isolate
+/// foreground mutation ref-counting semantics.
+class FakeBackupOperationLock extends Fake implements BackupOperationLock {
+  static bool _isForegroundMutation(String? op) =>
+      op == BackupOperationLock.taskMutationOperation ||
+      op == BackupOperationLock.noteMutationOperation;
+
+  bool _isLocked = false;
+  String? _currentOperation;
+  int _foregroundMutationRefCount = 0;
+
+  void reset() {
+    _isLocked = false;
+    _currentOperation = null;
+    _foregroundMutationRefCount = 0;
+  }
+
+  @override
+  bool get isLocked => _isLocked;
+
+  @override
+  bool get isInRestoreCompletionCallback => false;
+
+  @override
+  Future<bool> acquire({
+    required String operation,
+    required String userId,
+    Duration timeout = const Duration(minutes: 5),
+    SharedPreferences? prefs,
+    File? lockFile,
+    bool skipFileLockInTest = false,
+    bool allowInMemoryFallbackInTest = false,
+  }) async {
+    if (_isLocked) {
+      if (_isForegroundMutation(operation) &&
+          _isForegroundMutation(_currentOperation)) {
+        _foregroundMutationRefCount++;
+        return true;
+      }
+      return false;
+    }
+    _isLocked = true;
+    _currentOperation = operation;
+    _foregroundMutationRefCount = _isForegroundMutation(operation) ? 1 : 0;
+    return true;
+  }
+
+  @override
+  Future<void> release({SharedPreferences? prefs}) async {
+    if (!_isLocked) return;
+    if (_isForegroundMutation(_currentOperation) &&
+        _foregroundMutationRefCount > 1) {
+      _foregroundMutationRefCount--;
+      return;
+    }
+    _isLocked = false;
+    _currentOperation = null;
+    _foregroundMutationRefCount = 0;
+  }
+
+  @override
+  Future<void> runWithRestoreCompletionCallback(
+      Future<void> Function() action) async {
+    await action();
+  }
+}
 
 /// Fake in-memory FoldersRepository for unit/widget testing
 class FakeFoldersRepository implements FoldersRepository {
@@ -50,6 +120,9 @@ class FakeNotesRepository implements NotesRepository {
   Future<List<Note>> getNotes() async => _notes.values.toList();
 
   @override
+  Future<List<Note>> getTrashNotes() async => [];
+
+  @override
   Future<List<Note>> queryHabits() async => [];
 
   @override
@@ -87,6 +160,7 @@ void main() {
 
   late FakeFoldersRepository foldersRepo;
   late FakeNotesRepository notesRepo;
+  late FakeBackupOperationLock fakeBackupLock;
   late NotesProvider notesProvider;
   late PremiumEntitlementManager entitlementManager;
 
@@ -95,15 +169,18 @@ void main() {
     FlutterSecureStorage.setMockInitialValues({});
     foldersRepo = FakeFoldersRepository();
     notesRepo = FakeNotesRepository();
+    fakeBackupLock = FakeBackupOperationLock();
     entitlementManager = PremiumEntitlementManager();
 
     notesProvider = NotesProvider(
       notesRepository: notesRepo,
       foldersRepository: foldersRepo,
+      backupLock: fakeBackupLock,
     );
   });
 
   tearDown(() {
+    fakeBackupLock.reset();
     entitlementManager.dispose();
     notesProvider.dispose();
   });

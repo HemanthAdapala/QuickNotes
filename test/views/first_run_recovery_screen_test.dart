@@ -9,6 +9,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:quick_notes/controllers/first_run_recovery_controller.dart';
 import 'package:quick_notes/services/backup/backup_integrity.dart';
 import 'package:quick_notes/services/backup/backup_manifest.dart';
+import 'package:quick_notes/services/backup/backup_operation_lock.dart';
 import 'package:quick_notes/services/backup/backup_storage_adapter.dart';
 import 'package:quick_notes/services/backup/remote_backup_metadata.dart';
 import 'package:quick_notes/services/backup/restore_engine.dart';
@@ -70,6 +71,45 @@ class FakeRestoreEngine extends RestoreEngine {
   }
 }
 
+/// In-memory BackupOperationLock fake that avoids real dart:io file locking
+/// inside widget-test FakeAsync zones while preserving acquire/release semantics.
+class FakeBackupOperationLock extends Fake implements BackupOperationLock {
+  bool _isLocked = false;
+
+  void reset() {
+    _isLocked = false;
+  }
+
+  @override
+  bool get isLocked => _isLocked;
+
+  @override
+  Future<bool> acquire({
+    required String operation,
+    required String userId,
+    Duration timeout = const Duration(minutes: 5),
+    SharedPreferences? prefs,
+    File? lockFile,
+    bool skipFileLockInTest = false,
+    bool allowInMemoryFallbackInTest = false,
+  }) async {
+    if (_isLocked) return false;
+    _isLocked = true;
+    return true;
+  }
+
+  @override
+  Future<void> release({SharedPreferences? prefs}) async {
+    _isLocked = false;
+  }
+
+  @override
+  Future<void> runWithRestoreCompletionCallback(
+      Future<void> Function() action) async {
+    await action();
+  }
+}
+
 /// Testable controller tracking invocations
 class MockFirstRunRecoveryController extends FirstRunRecoveryController {
   int restoreCalls = 0;
@@ -82,6 +122,7 @@ class MockFirstRunRecoveryController extends FirstRunRecoveryController {
     super.restoreEngine,
     super.storageAdapter,
     super.completionStore,
+    super.backupLock,
     super.customTempDir,
   });
 
@@ -141,11 +182,6 @@ void main() {
     SharedPreferences.setMockInitialValues({});
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(
-      const MethodChannel('plugins.flutter.io/path_provider'),
-      (MethodCall methodCall) async => '.',
-    );
-    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-        .setMockMethodCallHandler(
       const MethodChannel('plugins.it_nomads.com/flutter_secure_storage'),
       (MethodCall methodCall) async => null,
     );
@@ -154,6 +190,7 @@ void main() {
   group('FirstRunRecoveryScreen Widget Tests', () {
     late FakeStorageAdapter fakeStorage;
     late FakeRestoreEngine fakeRestoreEngine;
+    late FakeBackupOperationLock fakeBackupLock;
     late RecoveryCompletionStore completionStore;
     late Directory tempTestDir;
 
@@ -192,11 +229,23 @@ void main() {
       SharedPreferences.setMockInitialValues({});
       fakeStorage = FakeStorageAdapter();
       fakeRestoreEngine = FakeRestoreEngine();
+      fakeBackupLock = FakeBackupOperationLock();
       completionStore = RecoveryCompletionStore();
       tempTestDir = Directory.systemTemp.createTempSync('recovery_screen_test_');
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(
+        const MethodChannel('plugins.flutter.io/path_provider'),
+        (MethodCall methodCall) async => tempTestDir.path,
+      );
     });
 
     tearDown(() {
+      fakeBackupLock.reset();
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(
+        const MethodChannel('plugins.flutter.io/path_provider'),
+        null,
+      );
       try {
         if (tempTestDir.existsSync()) {
           tempTestDir.deleteSync(recursive: true);
@@ -222,6 +271,7 @@ void main() {
         restoreEngine: fakeRestoreEngine,
         storageAdapter: fakeStorage,
         completionStore: completionStore,
+        backupLock: fakeBackupLock,
         customTempDir: tempTestDir,
       );
 
@@ -242,6 +292,7 @@ void main() {
         restoreEngine: fakeRestoreEngine,
         storageAdapter: fakeStorage,
         completionStore: completionStore,
+        backupLock: fakeBackupLock,
         customTempDir: tempTestDir,
       );
 
@@ -261,6 +312,7 @@ void main() {
         restoreEngine: fakeRestoreEngine,
         storageAdapter: fakeStorage,
         completionStore: completionStore,
+        backupLock: fakeBackupLock,
         customTempDir: tempTestDir,
       );
 
@@ -281,6 +333,7 @@ void main() {
         restoreEngine: fakeRestoreEngine,
         storageAdapter: fakeStorage,
         completionStore: completionStore,
+        backupLock: fakeBackupLock,
         customTempDir: tempTestDir,
       );
 
@@ -321,6 +374,7 @@ void main() {
         restoreEngine: fakeRestoreEngine,
         storageAdapter: fakeStorage,
         completionStore: completionStore,
+        backupLock: fakeBackupLock,
         customTempDir: tempTestDir,
       );
 
@@ -339,6 +393,7 @@ void main() {
         restoreEngine: fakeRestoreEngine,
         storageAdapter: fakeStorage,
         completionStore: completionStore,
+        backupLock: fakeBackupLock,
         customTempDir: tempTestDir,
       );
 
@@ -361,6 +416,7 @@ void main() {
         restoreEngine: fakeRestoreEngine,
         storageAdapter: fakeStorage,
         completionStore: completionStore,
+        backupLock: fakeBackupLock,
         customTempDir: tempTestDir,
       );
 
@@ -382,6 +438,7 @@ void main() {
         restoreEngine: fakeRestoreEngine,
         storageAdapter: fakeStorage,
         completionStore: completionStore,
+        backupLock: fakeBackupLock,
         customTempDir: tempTestDir,
       );
 
@@ -403,6 +460,7 @@ void main() {
         restoreEngine: fakeRestoreEngine,
         storageAdapter: fakeStorage,
         completionStore: completionStore,
+        backupLock: fakeBackupLock,
         customTempDir: tempTestDir,
       );
 
@@ -422,6 +480,7 @@ void main() {
         restoreEngine: fakeRestoreEngine,
         storageAdapter: fakeStorage,
         completionStore: completionStore,
+        backupLock: fakeBackupLock,
         customTempDir: tempTestDir,
       );
 
@@ -458,6 +517,7 @@ void main() {
         restoreEngine: fakeRestoreEngine,
         storageAdapter: fakeStorage,
         completionStore: completionStore,
+        backupLock: fakeBackupLock,
         customTempDir: tempTestDir,
       );
 
@@ -487,6 +547,7 @@ void main() {
         restoreEngine: fakeRestoreEngine,
         storageAdapter: fakeStorage,
         completionStore: completionStore,
+        backupLock: fakeBackupLock,
         customTempDir: tempTestDir,
       );
 
@@ -512,6 +573,7 @@ void main() {
         restoreEngine: fakeRestoreEngine,
         storageAdapter: fakeStorage,
         completionStore: completionStore,
+        backupLock: fakeBackupLock,
         customTempDir: tempTestDir,
       );
 
@@ -529,6 +591,7 @@ void main() {
         restoreEngine: fakeRestoreEngine,
         storageAdapter: fakeStorage,
         completionStore: completionStore,
+        backupLock: fakeBackupLock,
         customTempDir: tempTestDir,
       );
 
@@ -556,6 +619,7 @@ void main() {
         restoreEngine: fakeRestoreEngine,
         storageAdapter: fakeStorage,
         completionStore: completionStore,
+        backupLock: fakeBackupLock,
         customTempDir: tempTestDir,
       );
 

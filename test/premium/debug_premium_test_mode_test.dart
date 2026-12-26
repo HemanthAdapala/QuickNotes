@@ -20,6 +20,7 @@ import 'package:quick_notes/repositories/folders_repository.dart';
 import 'package:quick_notes/repositories/notes_repository.dart';
 import 'package:quick_notes/repositories/tasks_repository.dart';
 import 'package:quick_notes/services/backup/backup_engine.dart';
+import 'package:quick_notes/services/backup/backup_operation_lock.dart';
 import 'package:quick_notes/services/backup/restore_engine.dart';
 import 'package:quick_notes/services/backup/zip_decoder.dart';
 import 'package:quick_notes/services/database_service.dart';
@@ -109,28 +110,87 @@ Widget createTestApp({
   );
 }
 
+/// In-memory BackupOperationLock fake that avoids real dart:io file locking
+/// inside widget-test FakeAsync zones while preserving acquire/release semantics.
+class FakeBackupOperationLock extends Fake implements BackupOperationLock {
+  bool _isLocked = false;
+
+  void reset() {
+    _isLocked = false;
+  }
+
+  @override
+  bool get isLocked => _isLocked;
+
+  @override
+  bool get isInRestoreCompletionCallback => false;
+
+  @override
+  Future<bool> acquire({
+    required String operation,
+    required String userId,
+    Duration timeout = const Duration(minutes: 5),
+    SharedPreferences? prefs,
+    File? lockFile,
+    bool skipFileLockInTest = false,
+    bool allowInMemoryFallbackInTest = false,
+  }) async {
+    if (_isLocked) return false;
+    _isLocked = true;
+    return true;
+  }
+
+  @override
+  Future<void> release({SharedPreferences? prefs}) async {
+    _isLocked = false;
+  }
+
+  @override
+  Future<void> runWithRestoreCompletionCallback(
+      Future<void> Function() action) async {
+    await action();
+  }
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   setUpAll(() {
     sqfliteFfiInit();
     databaseFactory = databaseFactoryFfi;
-
-    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-        .setMockMethodCallHandler(
-      const MethodChannel('plugins.flutter.io/path_provider'),
-      (MethodCall methodCall) async => '.',
-    );
   });
 
   group('Phase P9: Debug Premium Test Mode Infrastructure Tests', () {
     late PremiumEntitlementManager manager;
+    late FakeBackupOperationLock fakeBackupLock;
+    late Directory tempTestDir;
 
     setUp(() async {
       SharedPreferences.setMockInitialValues({});
       FlutterSecureStorage.setMockInitialValues({});
+      fakeBackupLock = FakeBackupOperationLock();
+      tempTestDir = Directory.systemTemp.createTempSync('debug_premium_test_');
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(
+        const MethodChannel('plugins.flutter.io/path_provider'),
+        (MethodCall methodCall) async => tempTestDir.path,
+      );
       manager = PremiumEntitlementManager();
       await manager.initialize();
+    });
+
+    tearDown(() {
+      fakeBackupLock.reset();
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(
+        const MethodChannel('plugins.flutter.io/path_provider'),
+        null,
+      );
+      try {
+        if (tempTestDir.existsSync()) {
+          tempTestDir.deleteSync(recursive: true);
+        }
+      } catch (_) {}
     });
 
     // ── TEST 1: Default State is System & Synchronized with Authoritative ─────
@@ -331,6 +391,31 @@ void main() {
           sessionType: SessionType.google,
         );
 
+        final db = await dbService.database;
+        final nowIso = DateTime.now().toIso8601String();
+        await db.insert(
+          'users',
+          {
+            'id': testUserId,
+            'createdAt': nowIso,
+            'updatedAt': nowIso,
+          },
+          conflictAlgorithm: ConflictAlgorithm.ignore,
+        );
+        await db.insert(
+          'user_identities',
+          {
+            'id': 'id_p9_isolation_google',
+            'userId': testUserId,
+            'provider': 'google',
+            'providerUserId': 'google_p9_isolation_test',
+            'email': 'p9_isolation@example.com',
+            'createdAt': nowIso,
+            'lastAuthenticatedAt': nowIso,
+          },
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
+
         final foldersRepo = SqliteFoldersRepository(dbService: dbService);
         final notesRepo = SqliteNotesRepository(dbService: dbService);
         final tasksRepo = SqliteTasksRepository(dbService: dbService);
@@ -406,6 +491,7 @@ void main() {
       final notesProvider = NotesProvider(
         foldersRepository: fakeFoldersRepo,
         notesRepository: fakeNotesRepo,
+        backupLock: fakeBackupLock,
       );
       final prefs = await SharedPreferences.getInstance();
       final settingsProvider = SettingsProvider(prefs: prefs);
@@ -502,6 +588,7 @@ void main() {
       final notesProvider = NotesProvider(
         foldersRepository: fakeFoldersRepo,
         notesRepository: fakeNotesRepo,
+        backupLock: fakeBackupLock,
       );
       final prefs = await SharedPreferences.getInstance();
       final settingsProvider = SettingsProvider(prefs: prefs);

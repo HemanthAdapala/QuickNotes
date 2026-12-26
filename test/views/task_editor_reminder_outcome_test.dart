@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -14,6 +15,7 @@ import 'package:quick_notes/models/task_status.dart';
 import 'package:quick_notes/providers/tasks_provider.dart';
 import 'package:quick_notes/repositories/tasks_repository.dart';
 import 'package:quick_notes/services/android_reminder_scheduler.dart';
+import 'package:quick_notes/services/backup/backup_operation_lock.dart';
 import 'package:quick_notes/services/clock_service.dart';
 import 'package:quick_notes/services/task_engine.dart';
 import 'package:quick_notes/services/widget_data_adapter.dart';
@@ -85,12 +87,91 @@ class _InMemoryTasksRepository implements TasksRepository {
   Future<int> generateUniqueNotificationId() async => _nextNotificationId++;
 }
 
+/// In-memory BackupOperationLock fake that avoids real dart:io file locking
+/// inside widget-test FakeAsync zones while reproducing same-isolate
+/// foreground mutation ref-counting semantics.
+class _FakeBackupOperationLock extends Fake implements BackupOperationLock {
+  static bool _isForegroundMutation(String? op) =>
+      op == BackupOperationLock.taskMutationOperation ||
+      op == BackupOperationLock.noteMutationOperation;
+
+  bool _isLocked = false;
+  String? _currentOperation;
+  int _foregroundMutationRefCount = 0;
+
+  void reset() {
+    _isLocked = false;
+    _currentOperation = null;
+    _foregroundMutationRefCount = 0;
+  }
+
+  @override
+  bool get isLocked => _isLocked;
+
+  @override
+  String? get currentOperation => _currentOperation;
+
+  @override
+  Future<bool> isLockedGlobally({File? lockFile}) async => _isLocked;
+
+  @override
+  bool get hasCustomLockFile => false;
+
+  @override
+  bool get isInRestoreCompletionCallback => false;
+
+  @override
+  Future<bool> acquire({
+    required String operation,
+    required String userId,
+    Duration timeout = const Duration(minutes: 5),
+    SharedPreferences? prefs,
+    File? lockFile,
+    bool skipFileLockInTest = false,
+    bool allowInMemoryFallbackInTest = false,
+  }) async {
+    if (_isLocked) {
+      if (_isForegroundMutation(operation) &&
+          _isForegroundMutation(_currentOperation)) {
+        _foregroundMutationRefCount++;
+        return true;
+      }
+      return false;
+    }
+    _isLocked = true;
+    _currentOperation = operation;
+    _foregroundMutationRefCount = _isForegroundMutation(operation) ? 1 : 0;
+    return true;
+  }
+
+  @override
+  Future<void> release({SharedPreferences? prefs}) async {
+    if (!_isLocked) return;
+    if (_isForegroundMutation(_currentOperation) &&
+        _foregroundMutationRefCount > 1) {
+      _foregroundMutationRefCount--;
+      return;
+    }
+    _isLocked = false;
+    _currentOperation = null;
+    _foregroundMutationRefCount = 0;
+  }
+
+  @override
+  Future<void> runWithRestoreCompletionCallback(
+      Future<void> Function() action) async {
+    await action();
+  }
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   const MethodChannel notificationsChannel =
       MethodChannel('dexterous.com/flutter/local_notifications');
   const MethodChannel homeWidgetChannel = MethodChannel('home_widget');
+  const MethodChannel pathProviderChannel =
+      MethodChannel('plugins.flutter.io/path_provider');
   const EventChannel homeWidgetUpdatesChannel =
       EventChannel('home_widget/updates');
 
@@ -105,6 +186,8 @@ void main() {
 
   late _InMemoryTasksRepository repository;
   late AndroidReminderScheduler scheduler;
+  late _FakeBackupOperationLock fakeBackupLock;
+  late Directory tempTestDir;
   late TaskEngine engine;
   TasksProvider? provider;
 
@@ -130,6 +213,14 @@ void main() {
 
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(homeWidgetChannel, (call) async => true);
+
+    tempTestDir =
+        Directory.systemTemp.createTempSync('task_editor_reminder_test_');
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(
+      pathProviderChannel,
+      (call) async => tempTestDir.path,
+    );
 
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockStreamHandler(
@@ -193,14 +284,18 @@ void main() {
 
     repository = _InMemoryTasksRepository();
     scheduler = AndroidReminderScheduler();
+    fakeBackupLock = _FakeBackupOperationLock();
     engine = TaskEngine(
       repository: repository,
       clock: const SystemClock(),
       scheduler: scheduler,
+      backupLock: fakeBackupLock,
+      customDocumentsDir: tempTestDir,
     );
   });
 
   tearDown(() async {
+    fakeBackupLock.reset();
     provider?.dispose();
     provider = null;
     AndroidReminderScheduler().resetForTesting();
@@ -210,8 +305,15 @@ void main() {
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(homeWidgetChannel, null);
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(pathProviderChannel, null);
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockStreamHandler(homeWidgetUpdatesChannel, null);
     debugDefaultTargetPlatformOverride = null;
+    try {
+      if (tempTestDir.existsSync()) {
+        tempTestDir.deleteSync(recursive: true);
+      }
+    } catch (_) {}
   });
 
   Future<void> runAndroidWidgetTest(
@@ -220,7 +322,7 @@ void main() {
   ) async {
     debugDefaultTargetPlatformOverride = TargetPlatform.android;
     try {
-      await engine.initialize();
+      await tester.runAsync(() => engine.initialize());
       final activeProvider = TasksProvider(engine: engine);
       provider = activeProvider;
       await activeProvider.loadTasks();

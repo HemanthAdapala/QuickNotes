@@ -808,7 +808,6 @@ void main() {
         'Non-time edit on past-due scheduled task returns pastReminderTime, cancels stale alarm, preserves SQLite row, and downgrades to waiting',
         () async {
       final baseNow = DateTime.now().toUtc();
-      final soonReminder = baseNow.add(const Duration(milliseconds: 120));
       final soonClock = TestClock(baseNow);
       final engine3 = TaskEngine(
         repository: SqliteTasksRepository(),
@@ -817,12 +816,17 @@ void main() {
       );
       await engine3.initialize();
 
+      // Compute the reminder deadline after initialize() with a generous margin
+      // so parallel suite CPU load cannot push it into the past before createTask.
+      final postInitNow = DateTime.now().toUtc();
+      final soonReminder = postInitNow.add(const Duration(milliseconds: 800));
+
       final created = await engine3.createTask(
         task: buildTask(
           id: 'task_c1',
           notificationId: 201,
           title: 'Original Title',
-          dueDate: baseNow.add(const Duration(hours: 1)),
+          dueDate: postInitNow.add(const Duration(hours: 1)),
           reminderTime: soonReminder,
           status: TaskStatus.scheduled,
           reminderEnabled: true,
@@ -833,7 +837,10 @@ void main() {
       expect(harness.alarmManagerTriggers.containsKey(201), isTrue);
 
       // Advance both real time and engine clock past soonReminder.
-      await Future<void>.delayed(const Duration(milliseconds: 160));
+      final remaining = soonReminder.difference(DateTime.now().toUtc());
+      if (!remaining.isNegative) {
+        await Future<void>.delayed(remaining + const Duration(milliseconds: 50));
+      }
       soonClock.advance(const Duration(seconds: 5));
       harness.methodCalls.clear();
 

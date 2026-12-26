@@ -764,13 +764,14 @@ void main() {
             ((c.arguments as Map)['platformSpecifics'] as Map)['channelId'] ==
                 AndroidReminderScheduler.channelId,
       );
-      final verifyPendingIdx = harness.methodCalls.lastIndexWhere(
-        (c) => c.method == 'pendingNotificationRequests',
-      );
       final deleteV3Idx = harness.methodCalls.indexWhere(
         (c) =>
             c.method == 'deleteNotificationChannel' &&
             c.arguments == AndroidReminderScheduler.legacyAlarmChannelIdV3,
+      );
+      final verifyPendingIdx = harness.methodCalls.indexWhere(
+        (c) => c.method == 'pendingNotificationRequests',
+        schedule101Idx + 1,
       );
 
       expect(createV4Idx, greaterThanOrEqualTo(0));
