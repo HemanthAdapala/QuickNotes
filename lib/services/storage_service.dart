@@ -2,12 +2,213 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:path/path.dart';
 import 'package:path_provider/path_provider.dart';
+import 'package:uuid/uuid.dart';
 import 'backup/attachment_uri_resolver.dart';
 import 'database_service.dart';
 import 'vault_service.dart';
 
 class StorageService {
   static int _persistSequence = 0;
+  static const Uuid _uuid = Uuid();
+
+  /// Generates a collision-safe `.m4a` filename for temporary voice-recording
+  /// staging prior to finalization via [persistAudioFile].
+  static String createAudioStagingFilename() {
+    return 'voice_staging_${_uuid.v4()}.m4a';
+  }
+
+  /// Extracts candidate audio path/URI strings from a note's `attachments` list.
+  static List<String> extractAudioAttachmentPaths(
+    Iterable<Map<String, dynamic>> attachments,
+  ) {
+    final result = <String>[];
+    for (final entry in attachments) {
+      final type = entry['type']?.toString().toLowerCase() ?? '';
+      final isVoice = type == 'voice' || type == 'audio';
+      for (final key in const ['path', 'url']) {
+        final raw = entry[key]?.toString().trim() ?? '';
+        if (raw.isEmpty) continue;
+        if (isVoice || AttachmentUriResolver.isAudioAttachmentPath(raw)) {
+          result.add(raw);
+        }
+      }
+    }
+    return result;
+  }
+
+  /// Safely deletes managed audio files under `<appDocuments>/audio/` that are
+  /// no longer referenced by any surviving note.
+  ///
+  /// Guarantees:
+  /// - Never deletes files outside `<appDocuments>/audio/`.
+  /// - Never deletes a file still referenced by [survivingReferencedPaths].
+  /// - Handles missing files and per-file deletion failures gracefully without
+  ///   throwing or corrupting note deletion.
+  static Future<int> cleanupUnreferencedAudioFiles({
+    required Iterable<String> candidatePaths,
+    required Iterable<String> survivingReferencedPaths,
+    Directory? customDocumentsDir,
+  }) async {
+    final candidatesList = candidatePaths
+        .map((e) => e.trim())
+        .where((e) => e.isNotEmpty)
+        .toList();
+    if (candidatesList.isEmpty) return 0;
+
+    final String docsDirPath;
+    if (customDocumentsDir != null) {
+      docsDirPath = customDocumentsDir.path;
+    } else {
+      try {
+        docsDirPath = (await getApplicationDocumentsDirectory()).path;
+      } catch (_) {
+        return 0;
+      }
+    }
+
+    final audioDirPath = normalize(join(docsDirPath, 'audio'));
+    final audioDirKey = _pathComparisonKey(audioDirPath);
+
+    String? canonicalManagedAudioPath(String rawPathOrUri) {
+      final resolved = AttachmentUriResolver.resolveLocalPathSync(
+        rawPathOrUri,
+        docsDirPath: docsDirPath,
+      );
+      if (resolved.trim().isEmpty) return null;
+      final normalized = normalize(resolved);
+      final parentKey = _pathComparisonKey(dirname(normalized));
+      if (parentKey != audioDirKey) return null;
+      if (!AttachmentUriResolver.isAudioAttachmentPath(normalized)) return null;
+      return normalized;
+    }
+
+    final protectedKeys = <String>{};
+    for (final ref in survivingReferencedPaths) {
+      final managed = canonicalManagedAudioPath(ref);
+      if (managed != null) {
+        protectedKeys.add(_pathComparisonKey(managed));
+      }
+    }
+
+    final seenCandidateKeys = <String>{};
+    var deletedCount = 0;
+    for (final rawCandidate in candidatesList) {
+      final managed = canonicalManagedAudioPath(rawCandidate);
+      if (managed == null) continue;
+      final key = _pathComparisonKey(managed);
+      if (!seenCandidateKeys.add(key)) continue;
+      if (protectedKeys.contains(key)) continue;
+
+      try {
+        final file = File(managed);
+        if (file.existsSync()) {
+          await file.delete();
+          deletedCount++;
+        }
+      } catch (_) {
+        // Best-effort cleanup; never break note deletion.
+      }
+    }
+    return deletedCount;
+  }
+
+  /// Finalizes a staged voice recording into durable app-private
+  /// `<appDocuments>/audio/` storage using a collision-safe UUID `.m4a`
+  /// filename and returns its persisted file path.
+  ///
+  /// Uses an atomic rename when supported by the filesystem, falling back to
+  /// copy + size verification before removing the staging file. Throws an
+  /// explicit exception if the source is missing, empty, or cannot be written.
+  static Future<String> persistAudioFile(
+    String sourcePathOrUri, {
+    Directory? customDocumentsDir,
+    String Function()? idGenerator,
+  }) async {
+    final trimmed = sourcePathOrUri.trim();
+    if (trimmed.isEmpty) {
+      throw ArgumentError('Audio source path must not be empty');
+    }
+
+    final sourcePath = normalizeLocalFilePath(trimmed);
+    final sourceFile = File(sourcePath);
+    if (!sourceFile.existsSync()) {
+      throw FileSystemException('Source audio file does not exist', sourcePath);
+    }
+
+    final sourceLength = await sourceFile.length();
+    if (sourceLength <= 0) {
+      throw FileSystemException('Source audio file is empty', sourcePath);
+    }
+
+    final docsDir =
+        customDocumentsDir ?? await getApplicationDocumentsDirectory();
+    final audioDir = Directory(join(docsDir.path, 'audio'));
+    if (!audioDir.existsSync()) {
+      audioDir.createSync(recursive: true);
+    }
+
+    if (normalize(sourceFile.parent.path) == normalize(audioDir.path)) {
+      return sourceFile.path;
+    }
+
+    const ext = '.m4a';
+    final nextId = idGenerator ?? _uuid.v4;
+
+    File destFile;
+    var attempts = 0;
+    do {
+      final candidateId = attempts == 0
+          ? nextId()
+          : '${nextId()}_${DateTime.now().microsecondsSinceEpoch}_$attempts';
+      destFile = File(join(audioDir.path, 'voice_$candidateId$ext'));
+      attempts++;
+    } while (destFile.existsSync());
+
+    // Prefer atomic rename on the same filesystem.
+    try {
+      final renamed = await sourceFile.rename(destFile.path);
+      if (!renamed.existsSync() || (await renamed.length()) != sourceLength) {
+        throw FileSystemException(
+          'Persisted audio file failed post-rename integrity verification',
+          renamed.path,
+        );
+      }
+      return renamed.path;
+    } on FileSystemException {
+      // Fall back to copy + verify + staging cleanup (e.g., cross-filesystem EXDEV).
+      try {
+        final copied = await sourceFile.copy(destFile.path);
+        final copiedLength =
+            copied.existsSync() ? await copied.length() : -1;
+        if (copiedLength != sourceLength) {
+          if (copied.existsSync()) {
+            try {
+              await copied.delete();
+            } catch (_) {}
+          }
+          throw FileSystemException(
+            'Persisted audio file failed post-copy integrity verification',
+            copied.path,
+          );
+        }
+        try {
+          await sourceFile.delete();
+        } catch (_) {
+          // Best-effort staging cleanup after durable destination is verified.
+        }
+        return copied.path;
+      } catch (e) {
+        if (destFile.existsSync()) {
+          try {
+            if ((await destFile.length()) != sourceLength) {
+              await destFile.delete();
+            }
+          } catch (_) {}
+        }
+        rethrow;
+      }
+    }
+  }
 
   /// Copies a locally picked image file (for example from Android's volatile
   /// picker cache) into persistent `<appDocuments>/images/` storage and returns

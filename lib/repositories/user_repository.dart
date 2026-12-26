@@ -64,7 +64,7 @@ class UserRepository {
     final sessionManager = SessionManager();
     await sessionManager.init();
 
-    if (!sessionManager.isLoggedIn) {
+    if (sessionManager.needsSessionRecovery || !sessionManager.isLoggedIn) {
       _currentUser = null;
       return null;
     }

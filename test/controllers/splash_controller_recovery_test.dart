@@ -40,6 +40,11 @@ class FakeSessionManager implements SessionManager {
   }
 
   @override
+  void resetForTesting() {
+    hasEstablishedSessionToReturn = false;
+  }
+
+  @override
   bool get isInitialized => true;
 
   @override

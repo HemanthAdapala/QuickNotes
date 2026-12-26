@@ -3,7 +3,8 @@ import 'package:path/path.dart';
 import 'package:path_provider/path_provider.dart';
 import 'dart:io' show Platform;
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
-import 'package:flutter/foundation.dart' show kIsWeb, kDebugMode, debugPrint;
+import 'package:flutter/foundation.dart'
+    show kIsWeb, kDebugMode, debugPrint, visibleForTesting;
 import 'package:uuid/uuid.dart';
 import '../models/note.dart';
 import '../models/folder.dart';
@@ -17,6 +18,7 @@ class DatabaseService {
   static final DatabaseService instance = DatabaseService._privateConstructor();
 
   static Database? _database;
+  static Future<Database>? _initFuture;
 
   // In-memory web fallback store
   static final List<Note> _webNotes = [];
@@ -25,8 +27,32 @@ class DatabaseService {
 
   Future<Database> get database async {
     if (_database != null) return _database!;
-    _database = await _initDatabase();
-    return _database!;
+    final pending = _initFuture;
+    if (pending != null) {
+      return await pending;
+    }
+    final init = _initDatabase();
+    _initFuture = init;
+    try {
+      final db = await init;
+      _database = db;
+      return db;
+    } finally {
+      if (identical(_initFuture, init)) {
+        _initFuture = null;
+      }
+    }
+  }
+
+  /// Closes and clears the cached database instance for cold-isolate tests.
+  @visibleForTesting
+  Future<void> resetForTesting() async {
+    _initFuture = null;
+    final db = _database;
+    _database = null;
+    if (db != null) {
+      await db.close();
+    }
   }
 
   Future<Database> _initDatabase() async {

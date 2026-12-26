@@ -55,6 +55,9 @@ class FakeSessionManager implements SessionManager {
   Future<void> markSessionEstablished({String? userId}) async {}
 
   @override
+  void resetForTesting() {}
+
+  @override
   bool get isAuthenticated =>
       activeSessionType != SessionType.offline && isLoggedIn;
 

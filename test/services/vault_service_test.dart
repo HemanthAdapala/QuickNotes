@@ -106,14 +106,22 @@ void main() {
       expect(await vault.decryptText(enc2), equals(plain));
     });
 
-    test('5. Decrypting plaintext fallback or malformed input does not throw',
+    test('5. Decrypting empty/legacy plaintext succeeds while malformed IV:ciphertext throws VaultException',
         () async {
       final vault = VaultService.instance;
       expect(await vault.decryptText(''), equals(''));
       expect(await vault.decryptText('unencrypted_legacy_text'),
           equals('unencrypted_legacy_text'));
-      expect(await vault.decryptText('corrupted:bad_base64_payload=='),
-          equals('corrupted:bad_base64_payload=='));
+      await expectLater(
+        vault.decryptText('corrupted:bad_base64_payload=='),
+        throwsA(
+          isA<VaultException>().having(
+            (e) => e.reason,
+            'reason',
+            VaultFailureReason.invalidCiphertext,
+          ),
+        ),
+      );
     });
 
     test('6. Biometrics toggle persists state in secure storage', () async {

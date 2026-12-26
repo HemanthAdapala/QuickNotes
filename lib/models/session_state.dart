@@ -3,4 +3,5 @@ enum SessionState {
   offline,
   noSession,
   firstLaunch,
+  recoveryRequired,
 }
