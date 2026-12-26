@@ -3,9 +3,14 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 import 'package:google_fonts/google_fonts.dart';
+import 'package:provider/provider.dart';
 import '../../controllers/first_run_recovery_controller.dart';
 import '../../controllers/login_controller.dart';
 import '../../core/animations/page_transitions.dart';
+import '../../core/legal_documents.dart';
+import 'legal_document_screen.dart';
+import '../../providers/notes_provider.dart';
+import '../../providers/tasks_provider.dart';
 import '../../services/recovery/first_run_recovery_state.dart';
 import '../../services/session_manager.dart';
 import '../widgets/tactile_button.dart';
@@ -44,8 +49,27 @@ class _FirstRunRecoveryFlowState extends State<FirstRunRecoveryFlow> {
       _controller = widget.controller!;
     } else {
       _isLocal = true;
-      _controller =
-          FirstRunRecoveryController(recoveryResult: widget.recoveryResult);
+      NotesProvider? notesProvider;
+      TasksProvider? tasksProvider;
+      try {
+        notesProvider = Provider.of<NotesProvider>(context, listen: false);
+      } catch (_) {}
+      try {
+        tasksProvider = Provider.of<TasksProvider>(context, listen: false);
+      } catch (_) {}
+      _controller = FirstRunRecoveryController(
+        recoveryResult: widget.recoveryResult,
+        onRestoreCompleted: () async {
+          await notesProvider?.loadFolders();
+          await notesProvider?.loadNotes();
+          await tasksProvider?.refresh();
+        },
+        onRollbackCompleted: () async {
+          await notesProvider?.loadFolders();
+          await notesProvider?.loadNotes();
+          await tasksProvider?.refresh();
+        },
+      );
     }
     _controller.addListener(_onControllerChanged);
   }
@@ -583,16 +607,121 @@ class _LoginScreenState extends State<LoginScreen> {
                                   },
                                 ),
                                 const SizedBox(height: 32),
-                                Text(
-                                  'By continuing, you agree to our Terms of Service and Privacy Policy.',
-                                  textAlign: TextAlign.center,
-                                  style: GoogleFonts.inter(
-                                    fontSize: 12,
-                                    color: isDark
-                                        ? const Color(0xFF8E8E93)
-                                        : const Color(0xFF9E9E9E),
-                                    height: 1.4,
-                                  ),
+                                Wrap(
+                                  alignment: WrapAlignment.center,
+                                  crossAxisAlignment: WrapCrossAlignment.center,
+                                  spacing: 4.0,
+                                  runSpacing: 2.0,
+                                  children: [
+                                    Text(
+                                      'By continuing, you agree to our',
+                                      style: GoogleFonts.inter(
+                                        fontSize: 12,
+                                        color: isDark
+                                            ? const Color(0xFF8E8E93)
+                                            : const Color(0xFF9E9E9E),
+                                        height: 1.4,
+                                      ),
+                                    ),
+                                    Semantics(
+                                      button: true,
+                                      label: 'Terms of Service',
+                                      child: InkWell(
+                                        borderRadius: BorderRadius.circular(4),
+                                        onTap: () {
+                                          Navigator.push(
+                                            context,
+                                            buildPageRoute(
+                                              const LegalDocumentScreen(
+                                                title: LegalDocuments
+                                                    .termsOfServiceTitle,
+                                                markdownContent: LegalDocuments
+                                                    .termsOfServiceMarkdown,
+                                              ),
+                                            ),
+                                          );
+                                        },
+                                        child: Padding(
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 2.0,
+                                            vertical: 2.0,
+                                          ),
+                                          child: Text(
+                                            'Terms of Service',
+                                            style: GoogleFonts.inter(
+                                              fontSize: 12,
+                                              fontWeight: FontWeight.w600,
+                                              decoration:
+                                                  TextDecoration.underline,
+                                              color: isDark
+                                                  ? const Color(0xFFD1D1D6)
+                                                  : const Color(0xFF666666),
+                                              height: 1.4,
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                    Text(
+                                      'and',
+                                      style: GoogleFonts.inter(
+                                        fontSize: 12,
+                                        color: isDark
+                                            ? const Color(0xFF8E8E93)
+                                            : const Color(0xFF9E9E9E),
+                                        height: 1.4,
+                                      ),
+                                    ),
+                                    Semantics(
+                                      button: true,
+                                      label: 'Privacy Policy',
+                                      child: InkWell(
+                                        borderRadius: BorderRadius.circular(4),
+                                        onTap: () {
+                                          Navigator.push(
+                                            context,
+                                            buildPageRoute(
+                                              const LegalDocumentScreen(
+                                                title: LegalDocuments
+                                                    .privacyPolicyTitle,
+                                                markdownContent: LegalDocuments
+                                                    .privacyPolicyMarkdown,
+                                              ),
+                                            ),
+                                          );
+                                        },
+                                        child: Padding(
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 2.0,
+                                            vertical: 2.0,
+                                          ),
+                                          child: Text(
+                                            'Privacy Policy',
+                                            style: GoogleFonts.inter(
+                                              fontSize: 12,
+                                              fontWeight: FontWeight.w600,
+                                              decoration:
+                                                  TextDecoration.underline,
+                                              color: isDark
+                                                  ? const Color(0xFFD1D1D6)
+                                                  : const Color(0xFF666666),
+                                              height: 1.4,
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                    Text(
+                                      '.',
+                                      style: GoogleFonts.inter(
+                                        fontSize: 12,
+                                        color: isDark
+                                            ? const Color(0xFF8E8E93)
+                                            : const Color(0xFF9E9E9E),
+                                        height: 1.4,
+                                      ),
+                                    ),
+                                  ],
                                 ),
                                 const SizedBox(height: 24),
                               ],

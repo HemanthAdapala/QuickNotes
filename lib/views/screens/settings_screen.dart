@@ -16,6 +16,7 @@ import 'backup_restore_screen.dart';
 import 'test_welcome_screen.dart';
 import 'storage_and_data_screen.dart';
 import 'legal_document_screen.dart';
+import '../../core/legal_documents.dart';
 import '../widgets/about_bottom_sheet.dart';
 import '../widgets/blurred_bottom_sheet.dart';
 import '../widgets/primary_screen_surface.dart';
@@ -232,60 +233,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
     );
   }
 
-  // Placeholder Markdown Content
-  static const String _faqMarkdown = '''
-# Frequently Asked Questions
-
-## 1. What is QuickNotes?
-QuickNotes is the fastest, most elegant way to capture your thoughts, organize your life, and secure your ideas.
-
-## 2. Is my data secure?
-Yes! Your data is stored locally on your device in a secure SQLite database. If you use the Backup & Sync feature, your data is securely encrypted before being uploaded to the cloud.
-
-## 3. How do I delete my account?
-You can delete your account by navigating to **Account Settings** and tapping on **Delete Account**. Please note that this action is irreversible.
-
-## 4. Does QuickNotes support Markdown?
-Absolutely! QuickNotes supports a rich text editing experience and full Markdown support.
-''';
-
-  static const String _tosMarkdown = '''
-# Terms of Service
-
-**Last Updated: August 2026**
-
-Welcome to QuickNotes. By using our application, you agree to these terms.
-
-## 1. Acceptance of Terms
-By accessing and using QuickNotes, you accept and agree to be bound by the terms and provision of this agreement.
-
-## 2. Privacy Policy
-We value your privacy. Our Privacy Policy explains how we collect, use, and protect your information. 
-
-## 3. User Conduct
-You agree not to use QuickNotes for any unlawful purpose or in any way that might harm, damage, or disparage any other party.
-
-## 4. Modifications
-We reserve the right to modify these terms at any time. Your continued use of the app constitutes acceptance of those changes.
-''';
-
-  static const String _privacyMarkdown = '''
-# Privacy Policy
-
-**Last Updated: August 2026**
-
-## 1. Data Collection
-QuickNotes is designed with privacy in mind. We only collect the data necessary to provide you with the best possible experience.
-
-## 2. Local Storage
-By default, all your notes, tasks, and settings are stored locally on your device. We do not have access to this data unless you explicitly enable cloud sync.
-
-## 3. Cloud Synchronization
-If you choose to use our Backup & Sync feature, your data will be securely transmitted and stored on our servers. All data is encrypted in transit and at rest.
-
-## 4. Third-Party Services
-We do not sell, trade, or otherwise transfer your personally identifiable information to outside parties.
-''';
+  // Shared legal & FAQ documents (single source of truth in LegalDocuments).
+  static const String _faqMarkdown = LegalDocuments.faqMarkdown;
+  static const String _tosMarkdown = LegalDocuments.termsOfServiceMarkdown;
+  static const String _privacyMarkdown = LegalDocuments.privacyPolicyMarkdown;
 
   Widget _buildSectionHeader(String title, {required bool isDark}) {
     return Padding(

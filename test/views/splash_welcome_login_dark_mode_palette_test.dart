@@ -349,7 +349,7 @@ void main() {
 
       // 7. Footer #8E8E93
       final footer = tester.widget<Text>(
-        find.text('By continuing, you agree to our Terms of Service and Privacy Policy.'),
+        find.text('By continuing, you agree to our'),
       );
       expect(footer.style?.color, const Color(0xFF8E8E93));
 
@@ -442,7 +442,7 @@ void main() {
 
       // 7. Footer #9E9E9E
       final footer = tester.widget<Text>(
-        find.text('By continuing, you agree to our Terms of Service and Privacy Policy.'),
+        find.text('By continuing, you agree to our'),
       );
       expect(footer.style?.color, const Color(0xFF9E9E9E));
 
