@@ -2647,6 +2647,14 @@ class _NoteEditorScreenState extends State<NoteEditorScreen>
   }
 
   // --- Audio Recording operations ---
+  void _showRecordingErrorSnackBar(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).hideCurrentSnackBar();
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(message)),
+    );
+  }
+
   Future<void> _startRecording() async {
     try {
       final isGranted = await Permission.microphone.request().isGranted;
@@ -2655,51 +2663,89 @@ class _NoteEditorScreenState extends State<NoteEditorScreen>
       if (isGranted) {
         final Directory tempDir = await getTemporaryDirectory();
         final String path =
-            '${tempDir.path}/voice_note_${DateTime.now().millisecondsSinceEpoch}.m4a';
+            '${tempDir.path}/${StorageService.createAudioStagingFilename()}';
 
         await _audioRecorder
             .start(const RecordConfig(encoder: AudioEncoder.aacLc), path: path);
 
+        if (!mounted) return;
         setState(() {
           _isRecording = true;
           _recordDuration = 0;
         });
 
+        _recordTimer?.cancel();
         _recordTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
+          if (!mounted) {
+            timer.cancel();
+            return;
+          }
           setState(() {
             _recordDuration++;
           });
         });
       } else {
-        ScaffoldMessenger.of(context).hideCurrentSnackBar();
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text("Microphone permission denied")),
-        );
+        _showRecordingErrorSnackBar("Microphone permission denied");
       }
     } catch (e) {
       debugPrint("Error starting record: $e");
+      _recordTimer?.cancel();
+      if (mounted) {
+        setState(() {
+          _isRecording = false;
+        });
+      }
+      _showRecordingErrorSnackBar("Unable to start voice recording.");
     }
   }
 
   Future<void> _stopRecording() async {
-    try {
-      _recordTimer?.cancel();
-      final path = await _audioRecorder.stop();
+    final recordedDuration = _recordDuration;
+    _recordTimer?.cancel();
+    if (mounted) {
       setState(() {
         _isRecording = false;
       });
-      if (path != null) {
+    }
+
+    String? stagingPath;
+    try {
+      stagingPath = await _audioRecorder.stop();
+    } catch (e) {
+      debugPrint("Error stopping record: $e");
+      _showRecordingErrorSnackBar("Unable to stop voice recording cleanly.");
+      return;
+    }
+
+    if (stagingPath == null || stagingPath.trim().isEmpty) {
+      _showRecordingErrorSnackBar(
+          "Recording failed: no audio file was created.");
+      return;
+    }
+
+    try {
+      final persistedPath = await StorageService.persistAudioFile(stagingPath);
+      if (mounted) {
         setState(() {
           _attachments.add({
             'type': 'voice',
-            'path': path,
-            'duration': _recordDuration,
+            'path': persistedPath,
+            'duration': recordedDuration,
           });
           _hasChanges = true;
         });
       }
+    } on FileSystemException catch (e) {
+      debugPrint("Error persisting recorded audio: $e");
+      final msg = e.message.toLowerCase().contains('empty')
+          ? "Recording is empty and was not saved."
+          : e.message.toLowerCase().contains('does not exist')
+              ? "Recording file is missing and could not be saved."
+              : "Unable to save voice recording to storage.";
+      _showRecordingErrorSnackBar(msg);
     } catch (e) {
-      debugPrint("Error stopping record: $e");
+      debugPrint("Error persisting recorded audio: $e");
+      _showRecordingErrorSnackBar("Unable to save voice recording to storage.");
     }
   }
 
@@ -2813,6 +2859,7 @@ class _NoteEditorScreenState extends State<NoteEditorScreen>
           isArchived: _isArchived,
           isLocked: _isLocked,
           reminderTime: _reminderTime,
+          clearReminder: _reminderTime == null,
           folderId: _folderId,
           isHabit: _isHabit,
           habitRecurrence: _habitRecurrence,
@@ -3183,11 +3230,25 @@ class _NoteEditorScreenState extends State<NoteEditorScreen>
   }
 
   Future<void> _pickReminder() async {
+    final now = DateTime.now();
+    final firstDate = DateTime(now.year, now.month, now.day);
+    final lastDate = now.add(const Duration(days: 365));
+    final existing = _reminderTime;
+    DateTime initialDate;
+    if (existing != null) {
+      initialDate = existing.isBefore(firstDate) ? now : existing;
+    } else {
+      initialDate = now.add(const Duration(days: 1));
+    }
+    if (initialDate.isAfter(lastDate)) {
+      initialDate = lastDate;
+    }
+
     final pickedDate = await showDatePicker(
       context: context,
-      initialDate: _reminderTime ?? DateTime.now().add(const Duration(days: 1)),
-      firstDate: DateTime.now(),
-      lastDate: DateTime.now().add(const Duration(days: 365)),
+      initialDate: initialDate,
+      firstDate: firstDate,
+      lastDate: lastDate,
     );
 
     if (pickedDate != null && mounted) {
@@ -3209,6 +3270,96 @@ class _NoteEditorScreenState extends State<NoteEditorScreen>
         });
       }
     }
+  }
+
+  Future<void> _onReminderOptionSelected() async {
+    setState(() => _isNoteOptionsOpen = false);
+    if (_reminderTime == null) {
+      await _pickReminder();
+      return;
+    }
+    if (!mounted) return;
+
+    await showBlurredBottomSheet<void>(
+      context: context,
+      child: Builder(
+        builder: (sheetContext) {
+          final theme = Theme.of(sheetContext);
+          final isDark = theme.brightness == Brightness.dark;
+          return Align(
+            alignment: Alignment.bottomCenter,
+            child: Material(
+              color: isDark ? const Color(0xFF1C1C1E) : Colors.white,
+              borderRadius:
+                  const BorderRadius.vertical(top: Radius.circular(24)),
+              child: SafeArea(
+                top: false,
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 12, 20, 20),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        'Note Reminder',
+                        style: GoogleFonts.inter(
+                          fontSize: 16,
+                          fontWeight: FontWeight.w600,
+                          color: isDark
+                              ? Colors.white
+                              : const Color(0xFF1C1C1E),
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                      ListTile(
+                        leading: Icon(
+                          Icons.edit_notifications_rounded,
+                          color: isDark
+                              ? const Color(0xFFFF9500)
+                              : const Color(0xFFD97706),
+                        ),
+                        title: Text(
+                          'Change Reminder',
+                          style: GoogleFonts.inter(
+                            fontWeight: FontWeight.w500,
+                            color: isDark
+                                ? Colors.white
+                                : const Color(0xFF1C1C1E),
+                          ),
+                        ),
+                        onTap: () async {
+                          Navigator.of(sheetContext).pop();
+                          await _pickReminder();
+                        },
+                      ),
+                      ListTile(
+                        leading: const Icon(
+                          Icons.notifications_off_outlined,
+                          color: Colors.redAccent,
+                        ),
+                        title: Text(
+                          'Remove Reminder',
+                          style: GoogleFonts.inter(
+                            fontWeight: FontWeight.w500,
+                            color: Colors.redAccent,
+                          ),
+                        ),
+                        onTap: () {
+                          Navigator.of(sheetContext).pop();
+                          setState(() {
+                            _reminderTime = null;
+                            _hasChanges = true;
+                          });
+                        },
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          );
+        },
+      ),
+    );
   }
 
   void _onDeleteNoteSelected() async {
@@ -3287,10 +3438,22 @@ class _NoteEditorScreenState extends State<NoteEditorScreen>
                 label: _isLocked ? "Unlock Note" : "Lock Note with PIN",
                 onTap: () async {
                   if (!_isLocked) {
-                    final hasPin =
-                        await VaultService.instance.hasPinConfigured();
-                    if (!hasPin && mounted) {
-                      _showSetupPinDialog();
+                    try {
+                      final hasPin =
+                          await VaultService.instance.hasPinConfigured();
+                      if (!hasPin && mounted) {
+                        _showSetupPinDialog();
+                        return;
+                      }
+                    } on VaultException {
+                      if (mounted) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          const SnackBar(
+                            content: Text(
+                                'Secure Vault is temporarily unavailable on this device.'),
+                          ),
+                        );
+                      }
                       return;
                     }
                   }
@@ -4736,11 +4899,11 @@ class _NoteEditorScreenState extends State<NoteEditorScreen>
                               setState(() => _isNoteOptionsOpen = false),
                           isExpanded: _isNoteOptionsOpen,
                           expandedWidth: 192.0,
-                          expandedHeight: 250.0,
+                          expandedHeight: 300.0,
                           expandedChild: QuickNotesGlassActionMorph<void>(
                             isExpanded: _isNoteOptionsOpen,
                             width: 192.0,
-                            height: 250.0,
+                            height: 300.0,
                             collapsedWidth: 192.0,
                             collapsedHeight: 44.0,
                             collapsedRadius: 22.0,
@@ -4877,6 +5040,7 @@ class _NoteEditorScreenState extends State<NoteEditorScreen>
                             expandedChild: NoteEditorOptionsPopup(
                               isPinned: _isPinned,
                               isFavorite: _isFavorite,
+                              hasReminder: _reminderTime != null,
                               onTogglePin: () {
                                 setState(() {
                                   _isNoteOptionsOpen = false;
@@ -4897,6 +5061,7 @@ class _NoteEditorScreenState extends State<NoteEditorScreen>
                                   _isLocalSearchOpen = true;
                                 });
                               },
+                              onReminderTap: _onReminderOptionSelected,
                               onExportAndShare: () {
                                 setState(() => _isNoteOptionsOpen = false);
                                 _showExportDialog();
@@ -6313,40 +6478,15 @@ class _NoteEditorScreenState extends State<NoteEditorScreen>
         children: [
           body,
           Positioned(
-            left: 24,
-            right: 24,
-            bottom: 110,
-            child: Container(
-              padding: const EdgeInsets.all(16.0),
-              decoration: BoxDecoration(
-                color: theme.colorScheme.errorContainer,
-                borderRadius: BorderRadius.circular(20.0),
-                boxShadow: const [
-                  BoxShadow(
-                      color: Colors.black26, blurRadius: 10, spreadRadius: 1),
-                ],
-              ),
-              child: Row(
-                children: [
-                  const Icon(Icons.fiber_manual_record, color: Colors.red),
-                  const SizedBox(width: 12),
-                  Text(
+            left: 16,
+            right: 16,
+            bottom: 140,
+            child: SafeArea(
+              top: false,
+              child: RecordingStatusBanner(
+                statusText:
                     "Recording: ${_recordDuration ~/ 60}:${(_recordDuration % 60).toString().padLeft(2, '0')}",
-                    style: GoogleFonts.inter(
-                      color: theme.colorScheme.onErrorContainer,
-                      fontWeight: FontWeight.bold,
-                    ),
-                  ),
-                  const Spacer(),
-                  TextButton(
-                    onPressed: _stopRecording,
-                    style: TextButton.styleFrom(
-                      backgroundColor: theme.colorScheme.error,
-                      foregroundColor: Colors.white,
-                    ),
-                    child: const Text("STOP"),
-                  ),
-                ],
+                onStop: _stopRecording,
               ),
             ),
           ),
@@ -6731,7 +6871,20 @@ class _NoteEditorScreenState extends State<NoteEditorScreen>
             ElevatedButton(
               onPressed: () async {
                 if (formKey.currentState!.validate()) {
-                  await VaultService.instance.setVaultPin(pinController.text);
+                  try {
+                    await VaultService.instance.setVaultPin(pinController.text);
+                  } on VaultException {
+                    if (context.mounted) {
+                      Navigator.pop(context);
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(
+                          content: Text(
+                              'Unable to save Vault PIN. Secure storage is unavailable.'),
+                        ),
+                      );
+                    }
+                    return;
+                  }
                   if (context.mounted) {
                     Navigator.pop(context);
                     setState(() {
@@ -6746,6 +6899,74 @@ class _NoteEditorScreenState extends State<NoteEditorScreen>
           ],
         );
       },
+    );
+  }
+}
+
+/// Responsive, overflow-safe voice recording banner overlay.
+///
+/// Includes its own [Material] ancestor so text never falls back to Flutter's
+/// 48px yellow-underlined [DefaultTextStyle] when rendered outside a [Scaffold].
+class RecordingStatusBanner extends StatelessWidget {
+  final String statusText;
+  final VoidCallback onStop;
+
+  const RecordingStatusBanner({
+    super.key,
+    required this.statusText,
+    required this.onStop,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Material(
+      type: MaterialType.transparency,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 16.0, vertical: 12.0),
+        decoration: BoxDecoration(
+          color: theme.colorScheme.errorContainer,
+          borderRadius: BorderRadius.circular(20.0),
+          boxShadow: const [
+            BoxShadow(color: Colors.black26, blurRadius: 10, spreadRadius: 1),
+          ],
+        ),
+        child: Row(
+          children: [
+            const Icon(Icons.fiber_manual_record, color: Colors.red, size: 20),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                statusText,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: GoogleFonts.inter(
+                  fontSize: 15,
+                  decoration: TextDecoration.none,
+                  color: theme.colorScheme.onErrorContainer,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+            ),
+            const SizedBox(width: 12),
+            TextButton(
+              onPressed: onStop,
+              style: TextButton.styleFrom(
+                backgroundColor: theme.colorScheme.error,
+                foregroundColor: Colors.white,
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+                minimumSize: const Size(0, 36),
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              ),
+              child: const Text(
+                "STOP",
+                style: TextStyle(fontWeight: FontWeight.w700, fontSize: 13),
+              ),
+            ),
+          ],
+        ),
+      ),
     );
   }
 }

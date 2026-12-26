@@ -12,6 +12,7 @@ import '../../providers/notes_provider.dart';
 import '../../services/widget_data_adapter.dart';
 import 'card_context_menu.dart';
 import 'delete_confirmation_dialog.dart';
+import 'note_widget_preview_formatter.dart';
 import 'tactile_button.dart';
 
 class NotesStackWidget extends StatefulWidget {
@@ -51,6 +52,22 @@ class _NotesStackWidgetState extends State<NotesStackWidget>
   late Animation<double> _touchScaleAnimation;
   late List<Animation<double>> _cardEntranceAnimations;
   late List<Note> _currentNotesList;
+  String? _cachedPreviewSource;
+  String? _cachedFormattedPreview;
+
+  String _formatPreviewForDisplay(String previewText) {
+    if (previewText.isEmpty) {
+      return 'No additional text';
+    }
+    if (_cachedPreviewSource == previewText &&
+        _cachedFormattedPreview != null) {
+      return _cachedFormattedPreview!;
+    }
+    final formatted = formatNoteWidgetPreview(previewText);
+    _cachedPreviewSource = previewText;
+    _cachedFormattedPreview = formatted;
+    return formatted;
+  }
 
   @override
   void initState() {
@@ -786,9 +803,8 @@ class _NotesStackWidgetState extends State<NotesStackWidget>
                                             padding: const EdgeInsets.only(
                                                 bottom: 40.0),
                                             child: Text(
-                                              note.previewText.isNotEmpty
-                                                  ? note.previewText
-                                                  : 'No additional text',
+                                              _formatPreviewForDisplay(
+                                                  note.previewText),
                                               style: GoogleFonts.inter(
                                                 fontSize: 16.0,
                                                 color: isDark

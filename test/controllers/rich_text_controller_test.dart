@@ -456,5 +456,66 @@ Trailing paragraph with regular text.''';
             isTrue);
       });
     });
+
+    group('9. Fix A — Literal Underscores & Asterisks vs Paired Formatting',
+        () {
+      test(
+          'Preserves PREVIEW_A, snake_case_token, 2 * 3, and foo__bar without toggling styles',
+          () {
+        const literalContent = 'PREVIEW_A\nsnake_case_token\n2 * 3\nfoo__bar';
+        controller.setMarkdown(literalContent);
+
+        expect(controller.text, equals(literalContent));
+        for (final sc in controller.styledChars) {
+          expect(sc.style.italic, isFalse,
+              reason: 'Char "${sc.char}" must not be italicized');
+          expect(sc.style.bold, isFalse,
+              reason: 'Char "${sc.char}" must not be bolded');
+        }
+
+        final generated =
+            generateMarkdownFromStyledChars(controller.styledChars);
+        expect(generated, equals(literalContent));
+      });
+
+      test('Parses paired **bold**, *italic*, _italic_, __bold__, ~~strike~~ alongside literals',
+          () {
+        const mixed =
+            'PREVIEW_A **bold** *italic* _underitalic_ __underbold__ ~~strike~~ 2 * 3';
+        controller.setMarkdown(mixed);
+
+        expect(
+          controller.text,
+          equals('PREVIEW_A bold italic underitalic underbold strike 2 * 3'),
+        );
+
+        // Verify PREVIEW_A and 2 * 3 remain unstyled
+        for (int i = 0; i < 'PREVIEW_A'.length; i++) {
+          expect(controller.styledChars[i].style.italic, isFalse);
+          expect(controller.styledChars[i].style.bold, isFalse);
+        }
+        final tailIdx = controller.text.indexOf('2 * 3');
+        for (int i = tailIdx; i < controller.text.length; i++) {
+          expect(controller.styledChars[i].style.italic, isFalse);
+          expect(controller.styledChars[i].style.bold, isFalse);
+        }
+
+        // Verify paired spans got formatted
+        final boldIdx = controller.text.indexOf('bold');
+        expect(controller.styledChars[boldIdx].style.bold, isTrue);
+
+        final italicIdx = controller.text.indexOf('italic');
+        expect(controller.styledChars[italicIdx].style.italic, isTrue);
+
+        final underItalicIdx = controller.text.indexOf('underitalic');
+        expect(controller.styledChars[underItalicIdx].style.italic, isTrue);
+
+        final underBoldIdx = controller.text.indexOf('underbold');
+        expect(controller.styledChars[underBoldIdx].style.bold, isTrue);
+
+        final strikeIdx = controller.text.indexOf('strike');
+        expect(controller.styledChars[strikeIdx].style.strikethrough, isTrue);
+      });
+    });
   });
 }

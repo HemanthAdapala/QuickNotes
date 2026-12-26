@@ -90,7 +90,7 @@ void main() {
     });
 
     testWidgets(
-        '2. Expanded state renders 192x250 card with all 5 action items present',
+        '2. Expanded state renders 192x300 card with action items present',
         (WidgetTester tester) async {
       await tester.pumpWidget(buildNoteEditorApp());
       await tester.pumpAndSettle();
@@ -107,7 +107,7 @@ void main() {
 
       final Size size = tester.getSize(glassFinder);
       expect(size.width, closeTo(192.0, 0.5));
-      expect(size.height, closeTo(250.0, 0.5));
+      expect(size.height, closeTo(300.0, 0.5));
 
       // All 5 Note Editor actions are present in expanded state
       expect(find.text('Pin Note'), findsOneWidget);
@@ -118,7 +118,7 @@ void main() {
     });
 
     testWidgets(
-        '3. Open transition animates smoothly from 192x44 to 192x250 with spring physics',
+        '3. Open transition animates smoothly from 192x44 to 192x300 with spring physics',
         (WidgetTester tester) async {
       await tester.pumpWidget(buildNoteEditorApp());
       await tester.pumpAndSettle();
@@ -145,7 +145,7 @@ void main() {
       await tester.pumpAndSettle();
       final Size settledSize = tester.getSize(glassFinder);
       expect(settledSize.width, closeTo(192.0, 0.5));
-      expect(settledSize.height, closeTo(250.0, 0.5));
+      expect(settledSize.height, closeTo(300.0, 0.5));
     });
 
     testWidgets(
@@ -162,7 +162,7 @@ void main() {
       // Expand
       await tester.tap(find.byIcon(Icons.more_horiz_rounded));
       await tester.pumpAndSettle();
-      expect(tester.getSize(glassFinder).height, closeTo(250.0, 0.5));
+      expect(tester.getSize(glassFinder).height, closeTo(300.0, 0.5));
 
       // Tap outside to trigger outside-tap barrier dismissal
       await tester.tapAt(const Offset(100, 500));
@@ -173,7 +173,7 @@ void main() {
       }
       final Size midSize = tester.getSize(glassFinder);
       expect(midSize.width, closeTo(192.0, 0.5));
-      expect(midSize.height, lessThan(250.0));
+      expect(midSize.height, lessThan(300.0));
 
       await tester.pumpAndSettle();
       expect(tester.getSize(glassFinder), const Size(192.0, 44.0));
@@ -199,7 +199,7 @@ void main() {
 
       final Size midFlightSize = tester.getSize(glassFinder);
       expect(midFlightSize.height, greaterThan(44.0));
-      expect(midFlightSize.height, lessThan(250.0));
+      expect(midFlightSize.height, lessThan(300.0));
 
       // Interrupt with outside tap
       await tester.tapAt(const Offset(100, 500));
@@ -232,7 +232,7 @@ void main() {
       await tester.pumpAndSettle();
       final Size finalSize = tester.getSize(glassFinder);
       expect(finalSize.width, closeTo(192.0, 0.5));
-      expect(finalSize.height == 44.0 || finalSize.height == 250.0, isTrue);
+      expect(finalSize.height == 44.0 || finalSize.height == 300.0, isTrue);
     });
 
     testWidgets(

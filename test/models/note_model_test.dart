@@ -142,6 +142,42 @@ void main() {
         expect(
             note.previewText.contains('☐ Checklist task number 499'), isTrue);
       });
+
+      test(
+          'Fix A: Preserves literal underscores and asterisks while stripping paired markdown formatting',
+          () {
+        const content = '''
+PREVIEW_A
+snake_case_token
+2 * 3
+2 * 3 * 4
+foo__bar
+café_latte
+**bold** *italic* _also italic_ __strong__ ~~strike~~ ==highlight==
+''';
+
+        final note = Note(
+          id: 'note_fix_a_1',
+          title: 'Fix A Literal Markdown',
+          content: content,
+          tags: const [],
+          attachments: const [],
+          createdAt: now,
+          updatedAt: now,
+          colorValue: 0,
+        );
+
+        final lines = note.previewText.split('\n');
+        expect(lines, [
+          'PREVIEW_A',
+          'snake_case_token',
+          '2 * 3',
+          '2 * 3 * 4',
+          'foo__bar',
+          'café_latte',
+          'bold italic also italic strong strike highlight',
+        ]);
+      });
     });
 
     group('3. Serialization and Deserialization (toMap / fromMap)', () {
@@ -322,6 +358,55 @@ void main() {
         expect(cleared.deletedAt, isNull);
         expect(cleared.trashedByFolderId, isNull);
         expect(cleared.habitLastCompleted, isNull);
+      });
+
+      test('copyWith(content: ...) regenerates previewText automatically', () {
+        final base = Note(
+          id: 'preview_regen_1',
+          title: 'Title',
+          content: '- [ ] Initial item',
+          tags: const [],
+          attachments: const [],
+          createdAt: now,
+          updatedAt: now,
+          colorValue: 0,
+        );
+        expect(base.previewText, equals('☐ Initial item'));
+
+        final edited = base.copyWith(
+          content: '- [x] Updated **bold** item\n![img](https://a.com/x.png)\nAppendedToken',
+        );
+        expect(edited.previewText, equals('☑ Updated bold item\nAppendedToken'));
+      });
+
+      test('Title-only copyWith preserves existing previewText without recomputing', () {
+        final base = Note(
+          id: 'title_only_preview_1',
+          title: 'Old Title',
+          content: 'Body line',
+          previewText: 'Custom preserved preview',
+          tags: const [],
+          attachments: const [],
+          createdAt: now,
+          updatedAt: now,
+          colorValue: 0,
+        );
+
+        final titleUpdated = base.copyWith(title: 'New Title');
+        expect(titleUpdated.title, equals('New Title'));
+        expect(titleUpdated.previewText, equals('Custom preserved preview'));
+
+        final sameContentUpdated = base.copyWith(
+          title: 'New Title 2',
+          content: 'Body line',
+        );
+        expect(sameContentUpdated.previewText, equals('Custom preserved preview'));
+
+        final explicitPreview = base.copyWith(
+          content: 'Completely new body',
+          previewText: 'Explicit Override',
+        );
+        expect(explicitPreview.previewText, equals('Explicit Override'));
       });
     });
 

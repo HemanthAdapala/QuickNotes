@@ -134,8 +134,8 @@ class Note {
         return match.group(1) ?? '';
       });
 
-      // Strip bold/italic/strikethrough/highlight formatting markers: **, *, __, _, ~~, ==
-      trimmed = trimmed.replaceAll(RegExp(r'\*\*|__|\*|_|~~|=='), '');
+      // Strip paired bold/italic/strikethrough/highlight formatting markers while preserving literal tokens
+      trimmed = _stripInlineMarkdownFormatting(trimmed);
 
       trimmed = trimmed.trim();
       if (trimmed.isNotEmpty) {
@@ -144,6 +144,42 @@ class Note {
     }
 
     return cleanLines.join('\n');
+  }
+
+  static final RegExp _previewBoldAsteriskRegex =
+      RegExp(r'\*\*(?=\S)(.+?)(?<=\S)\*\*');
+  static final RegExp _previewBoldUnderscoreRegex = RegExp(
+    r'(^|(?<=[^\p{L}\p{N}_]))__(?=\S)(.+?)(?<=\S)__(?=[^\p{L}\p{N}_]|$)',
+    unicode: true,
+  );
+  static final RegExp _previewStrikeRegex = RegExp(r'~~(?=\S)(.+?)(?<=\S)~~');
+  static final RegExp _previewHighlightRegex =
+      RegExp(r'==(?=\S)(.+?)(?<=\S)==');
+  static final RegExp _previewItalicAsteriskRegex =
+      RegExp(r'(?<!\*)\*(?=\S)(?!\*)(.+?)(?<=\S)(?<!\*)\*(?!\*)');
+  static final RegExp _previewItalicUnderscoreRegex = RegExp(
+    r'(^|(?<=[^\p{L}\p{N}_]))_(?=\S)(?!_)(.+?)(?<=\S)(?<!_)_(?=[^\p{L}\p{N}_]|$)',
+    unicode: true,
+  );
+
+  static String _stripInlineMarkdownFormatting(String text) {
+    var result = text;
+    result =
+        result.replaceAllMapped(_previewBoldAsteriskRegex, (m) => m.group(1)!);
+    result = result.replaceAllMapped(
+      _previewBoldUnderscoreRegex,
+      (m) => '${m.group(1)}${m.group(2)}',
+    );
+    result = result.replaceAllMapped(_previewStrikeRegex, (m) => m.group(1)!);
+    result =
+        result.replaceAllMapped(_previewHighlightRegex, (m) => m.group(1)!);
+    result = result.replaceAllMapped(
+        _previewItalicAsteriskRegex, (m) => m.group(1)!);
+    result = result.replaceAllMapped(
+      _previewItalicUnderscoreRegex,
+      (m) => '${m.group(1)}${m.group(2)}',
+    );
+    return result;
   }
 
   // Convert Note to a Map for database operations (serialize lists to JSON string)
@@ -314,11 +350,16 @@ class Note {
     int? version,
     int? lastSyncedVersion,
   }) {
+    final resolvedContent = content ?? this.content;
+    final resolvedPreviewText = previewText ??
+        (content != null && content != this.content
+            ? _generatePreviewText(resolvedContent)
+            : this.previewText);
     return Note(
       id: id ?? this.id,
       userId: userId ?? this.userId,
       title: title ?? this.title,
-      content: content ?? this.content,
+      content: resolvedContent,
       isPinned: isPinned ?? this.isPinned,
       isFavorite: isFavorite ?? this.isFavorite,
       isArchived: isArchived ?? this.isArchived,
@@ -343,7 +384,7 @@ class Note {
       habitLastCompleted: clearHabitLastCompleted
           ? null
           : (habitLastCompleted ?? this.habitLastCompleted),
-      previewText: previewText ?? this.previewText,
+      previewText: resolvedPreviewText,
       paperGuideType: paperGuideType ?? this.paperGuideType,
       paperGuideVisible: paperGuideVisible ?? this.paperGuideVisible,
       paperGuideHeight: paperGuideHeight ?? this.paperGuideHeight,

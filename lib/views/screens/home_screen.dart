@@ -19,6 +19,7 @@ import '../../services/notification_action_handler.dart';
 import '../../services/deep_link_coordinator.dart';
 import '../../services/session_manager.dart';
 import '../../models/notification_payload.dart';
+import '../../models/notification_type.dart';
 import '../../themes/app_theme.dart';
 import '../../core/animations/page_transitions.dart';
 import '../../core/animations/search_transition_routes.dart';
@@ -184,16 +185,38 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       }
     });
 
-    final initialPayload =
-        NotificationActionHandler.consumeLastLaunchedPayload();
-    if (initialPayload != null) {
+    final initialNotePayload =
+        NotificationActionHandler.consumeLastLaunchedPayload(
+      type: NotificationType.note,
+    );
+    if (initialNotePayload != null) {
       _activeNavIndex = 0;
-      _isNotesActive = false;
+      _isNotesActive = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) {
+          _handleNoteNotificationTap(initialNotePayload);
+        }
+      });
+    } else {
+      final peekedPayload =
+          NotificationActionHandler.peekLastLaunchedPayload();
+      if (peekedPayload != null &&
+          peekedPayload.type == NotificationType.task) {
+        _activeNavIndex = 0;
+        _isNotesActive = false;
+      }
     }
 
     _notificationSub =
         NotificationActionHandler.foregroundStream.listen((payload) {
-      if (mounted) {
+      if (!mounted) return;
+      if (payload.type == NotificationType.note) {
+        setState(() {
+          _activeNavIndex = 0;
+          _isNotesActive = true;
+        });
+        _handleNoteNotificationTap(payload);
+      } else if (payload.type == NotificationType.task) {
         setState(() {
           _activeNavIndex = 0;
           _isNotesActive = false; // Switch tab toggle to Tasks!
@@ -401,6 +424,32 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   }
 
   // ── FAB / prompt → new note ───────────────────────────────────────────────
+
+  String? _lastHandledNoteTapKey;
+
+  Future<void> _handleNoteNotificationTap(NotificationPayload payload) async {
+    final activeUserId = SessionManager().activeUserId;
+    if (payload.userId == null ||
+        payload.userId!.isEmpty ||
+        activeUserId == null ||
+        activeUserId.isEmpty ||
+        payload.userId != activeUserId) {
+      return;
+    }
+    final targetNoteId = payload.targetNoteId;
+    if (targetNoteId.isEmpty) return;
+
+    final tapKey = '$targetNoteId:${payload.notificationId ?? ''}';
+    if (_lastHandledNoteTapKey == tapKey) return;
+    _lastHandledNoteTapKey = tapKey;
+
+    final provider = Provider.of<NotesProvider>(context, listen: false);
+    if (provider.allActiveNotes.isEmpty) {
+      await provider.loadNotes();
+    }
+    if (!mounted) return;
+    _openNote(targetNoteId);
+  }
 
   /// Opens an existing note by [noteId] using the P1-D refined note opening transition.
   void _openNote(String noteId) {

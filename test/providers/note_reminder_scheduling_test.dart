@@ -3,10 +3,13 @@ import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:quick_notes/models/folder.dart';
 import 'package:quick_notes/models/note.dart';
+import 'package:quick_notes/models/notification_payload.dart';
+import 'package:quick_notes/models/notification_type.dart';
 import 'package:quick_notes/models/session_type.dart';
 import 'package:quick_notes/providers/notes_provider.dart';
 import 'package:quick_notes/repositories/folders_repository.dart';
 import 'package:quick_notes/repositories/notes_repository.dart';
+import 'package:quick_notes/services/note_notification_id_store.dart';
 import 'package:quick_notes/services/session_manager.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:timezone/data/latest_all.dart' as tz;
@@ -246,10 +249,22 @@ void main() {
       final args = call.arguments as Map;
 
       final createdNote = notesRepo.storage.values.first;
-      expect(args['id'], equals(createdNote.id.hashCode));
+      expect(
+        args['id'],
+        inInclusiveRange(
+          NoteNotificationIdStore.minNoteId,
+          NoteNotificationIdStore.maxNoteId,
+        ),
+      );
       expect(args['title'], equals('Reminder: Dentist Appointment'));
       expect(args['body'], contains('Routine dental checkup'));
-      expect(args['payload'], equals(createdNote.id));
+      final decodedPayload =
+          NotificationPayload.tryDecode(args['payload'] as String?);
+      expect(decodedPayload, isNotNull);
+      expect(decodedPayload!.type, equals(NotificationType.note));
+      expect(decodedPayload.targetNoteId, equals(createdNote.id));
+      expect(decodedPayload.userId, equals('usr_note_reminder_test'));
+      expect(decodedPayload.notificationId, equals(args['id']));
       // In flutter_local_notifications for Android, notification details are nested under 'platformSpecifics'
       if (args.containsKey('platformSpecifics')) {
         final specifics = args['platformSpecifics'] as Map;
@@ -325,7 +340,12 @@ void main() {
           notificationCalls.where((call) => call.method == 'cancel').toList();
       expect(cancelCalls, hasLength(1));
       expect(
-          cancelCalls.first.arguments['id'], equals(initialNote.id.hashCode));
+        cancelCalls.first.arguments['id'],
+        inInclusiveRange(
+          NoteNotificationIdStore.minNoteId,
+          NoteNotificationIdStore.maxNoteId,
+        ),
+      );
 
       final scheduleCalls = notificationCalls
           .where((call) => call.method == 'zonedSchedule')
@@ -361,7 +381,12 @@ void main() {
           notificationCalls.where((call) => call.method == 'cancel').toList();
       expect(cancelCalls, hasLength(1));
       expect(
-          cancelCalls.first.arguments['id'], equals(initialNote.id.hashCode));
+        cancelCalls.first.arguments['id'],
+        inInclusiveRange(
+          NoteNotificationIdStore.minNoteId,
+          NoteNotificationIdStore.maxNoteId,
+        ),
+      );
 
       final scheduleCalls = notificationCalls
           .where((call) => call.method == 'zonedSchedule')
@@ -390,7 +415,12 @@ void main() {
           notificationCalls.where((call) => call.method == 'cancel').toList();
       expect(cancelCalls, hasLength(1));
       expect(
-          cancelCalls.first.arguments['id'], equals(createdNote.id.hashCode));
+        cancelCalls.first.arguments['id'],
+        inInclusiveRange(
+          NoteNotificationIdStore.minNoteId,
+          NoteNotificationIdStore.maxNoteId,
+        ),
+      );
     });
 
     test('7. Restoring note from trash reschedules reminder if still in future',
@@ -417,7 +447,12 @@ void main() {
           .toList();
       expect(scheduleCalls, hasLength(1));
       expect(
-          scheduleCalls.first.arguments['id'], equals(createdNote.id.hashCode));
+        scheduleCalls.first.arguments['id'],
+        inInclusiveRange(
+          NoteNotificationIdStore.minNoteId,
+          NoteNotificationIdStore.maxNoteId,
+        ),
+      );
       expect(scheduleCalls.first.arguments['title'],
           equals('Reminder: Tax Filing Deadline'));
     });
@@ -443,7 +478,12 @@ void main() {
           notificationCalls.where((call) => call.method == 'cancel').toList();
       expect(cancelCalls, hasLength(1));
       expect(
-          cancelCalls.first.arguments['id'], equals(createdNote.id.hashCode));
+        cancelCalls.first.arguments['id'],
+        inInclusiveRange(
+          NoteNotificationIdStore.minNoteId,
+          NoteNotificationIdStore.maxNoteId,
+        ),
+      );
     });
   });
 }

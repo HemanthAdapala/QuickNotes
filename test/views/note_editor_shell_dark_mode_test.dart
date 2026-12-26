@@ -40,13 +40,13 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      // Verify geometry: 192 x 250
+      // Verify geometry: 192 x 300
       final popupFinder = find.byType(NoteEditorOptionsPopup);
       final sizedBox = tester.widget<SizedBox>(
         find.descendant(of: popupFinder, matching: find.byType(SizedBox)).first,
       );
       expect(sizedBox.width, 192.0);
-      expect(sizedBox.height, 250.0);
+      expect(sizedBox.height, 300.0);
 
       // Verify no opaque surface
       final containers = tester.widgetList<Container>(
@@ -95,13 +95,13 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      // Verify geometry: 192 x 250
+      // Verify geometry: 192 x 300
       final popupFinder = find.byType(NoteEditorOptionsPopup);
       final sizedBox = tester.widget<SizedBox>(
         find.descendant(of: popupFinder, matching: find.byType(SizedBox)).first,
       );
       expect(sizedBox.width, 192.0);
-      expect(sizedBox.height, 250.0);
+      expect(sizedBox.height, 300.0);
 
       // Verify no opaque #2C2C2C surface color
       final containers = tester.widgetList<Container>(

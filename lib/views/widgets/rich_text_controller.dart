@@ -3291,6 +3291,70 @@ class RangeTextEditingController extends TextEditingController {
   }
 }
 
+final RegExp _inlineWordAlnumRegex = RegExp(r'^[\p{L}\p{N}]$', unicode: true);
+
+bool _isInlineWhitespace(String ch) => ch == ' ' || ch == '\t';
+
+bool _isInlineWordAlnum(String ch) => _inlineWordAlnumRegex.hasMatch(ch);
+
+bool _hasClosingDoubleDelimiter(
+  String line,
+  int startIdx,
+  String delim, {
+  bool requireWordBoundary = false,
+}) {
+  if (startIdx + 2 >= line.length || _isInlineWhitespace(line[startIdx + 2])) {
+    return false;
+  }
+  if (requireWordBoundary &&
+      startIdx > 0 &&
+      _isInlineWordAlnum(line[startIdx - 1])) {
+    return false;
+  }
+  for (int j = startIdx + 3; j <= line.length - 2; j++) {
+    if (line[j] == delim[0] && line[j + 1] == delim[1]) {
+      if (_isInlineWhitespace(line[j - 1])) continue;
+      if (requireWordBoundary &&
+          j + 2 < line.length &&
+          _isInlineWordAlnum(line[j + 2])) {
+        continue;
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
+bool _hasClosingSingleDelimiter(
+  String line,
+  int startIdx,
+  String delim, {
+  bool requireWordBoundary = false,
+}) {
+  if (startIdx + 1 >= line.length ||
+      _isInlineWhitespace(line[startIdx + 1]) ||
+      line[startIdx + 1] == delim) {
+    return false;
+  }
+  if (requireWordBoundary &&
+      startIdx > 0 &&
+      _isInlineWordAlnum(line[startIdx - 1])) {
+    return false;
+  }
+  for (int j = startIdx + 2; j < line.length; j++) {
+    if (line[j] == delim) {
+      if (_isInlineWhitespace(line[j - 1])) continue;
+      if (requireWordBoundary &&
+          j + 1 < line.length &&
+          _isInlineWordAlnum(line[j + 1])) {
+        continue;
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
 List<StyledChar> parseMarkdownToStyledChars(String markdown,
     {Style? baseStyle}) {
   final List<StyledChar> result = [];
@@ -3513,15 +3577,72 @@ List<StyledChar> parseMarkdownToStyledChars(String markdown,
         }
       }
 
-      if (idx + 1 < line.length &&
-          (line.substring(idx, idx + 2) == '**' ||
-              line.substring(idx, idx + 2) == '__')) {
-        bold = !bold;
-        idx += 2;
-      } else if (line[idx] == '*' || line[idx] == '_') {
-        italic = !italic;
-        idx += 1;
-      } else if (idx + 2 < line.length &&
+      if (idx + 1 < line.length && line.substring(idx, idx + 2) == '**') {
+        final canClose = bold && idx > 0 && !_isInlineWhitespace(line[idx - 1]);
+        final canOpen = !bold && _hasClosingDoubleDelimiter(line, idx, '**');
+        if (canClose || canOpen) {
+          bold = !bold;
+          idx += 2;
+          continue;
+        }
+      } else if (idx + 1 < line.length &&
+          line.substring(idx, idx + 2) == '__') {
+        final canClose = bold &&
+            idx > 0 &&
+            !_isInlineWhitespace(line[idx - 1]) &&
+            (idx + 2 >= line.length || !_isInlineWordAlnum(line[idx + 2]));
+        final canOpen = !bold &&
+            _hasClosingDoubleDelimiter(
+              line,
+              idx,
+              '__',
+              requireWordBoundary: true,
+            );
+        if (canClose || canOpen) {
+          bold = !bold;
+          idx += 2;
+          continue;
+        }
+      } else if (line[idx] == '*') {
+        final canClose =
+            italic && idx > 0 && !_isInlineWhitespace(line[idx - 1]);
+        final canOpen = !italic && _hasClosingSingleDelimiter(line, idx, '*');
+        if (canClose || canOpen) {
+          italic = !italic;
+          idx += 1;
+          continue;
+        }
+      } else if (line[idx] == '_') {
+        final canClose = italic &&
+            idx > 0 &&
+            !_isInlineWhitespace(line[idx - 1]) &&
+            (idx + 1 >= line.length || !_isInlineWordAlnum(line[idx + 1]));
+        final canOpen = !italic &&
+            _hasClosingSingleDelimiter(
+              line,
+              idx,
+              '_',
+              requireWordBoundary: true,
+            );
+        if (canClose || canOpen) {
+          italic = !italic;
+          idx += 1;
+          continue;
+        }
+      } else if (idx + 1 < line.length &&
+          line.substring(idx, idx + 2) == '~~') {
+        final canClose =
+            strikethrough && idx > 0 && !_isInlineWhitespace(line[idx - 1]);
+        final canOpen =
+            !strikethrough && _hasClosingDoubleDelimiter(line, idx, '~~');
+        if (canClose || canOpen) {
+          strikethrough = !strikethrough;
+          idx += 2;
+          continue;
+        }
+      }
+
+      if (idx + 2 < line.length &&
           line.substring(idx, idx + 3) == '<u>') {
         underline = true;
         idx += 3;
@@ -3529,10 +3650,6 @@ List<StyledChar> parseMarkdownToStyledChars(String markdown,
           line.substring(idx, idx + 4) == '</u>') {
         underline = false;
         idx += 4;
-      } else if (idx + 1 < line.length &&
-          line.substring(idx, idx + 2) == '~~') {
-        strikethrough = !strikethrough;
-        idx += 2;
       } else {
         result.add(StyledChar(
           char: line[idx],

@@ -13,9 +13,11 @@ import '../../core/motion/quick_notes_haptics.dart';
 class NoteEditorOptionsPopup extends StatelessWidget {
   final bool isPinned;
   final bool isFavorite;
+  final bool hasReminder;
   final VoidCallback? onTogglePin;
   final VoidCallback? onToggleFavorite;
   final VoidCallback? onFindInNote;
+  final VoidCallback? onReminderTap;
   final VoidCallback? onExportAndShare;
   final VoidCallback? onDeleteNote;
 
@@ -23,9 +25,11 @@ class NoteEditorOptionsPopup extends StatelessWidget {
     super.key,
     required this.isPinned,
     required this.isFavorite,
+    this.hasReminder = false,
     this.onTogglePin,
     this.onToggleFavorite,
     this.onFindInNote,
+    this.onReminderTap,
     this.onExportAndShare,
     this.onDeleteNote,
   });
@@ -128,7 +132,7 @@ class NoteEditorOptionsPopup extends StatelessWidget {
 
     return SizedBox(
       width: 192,
-      height: 250,
+      height: 300,
       child: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -179,7 +183,27 @@ class NoteEditorOptionsPopup extends StatelessWidget {
             dividerColor: dividerColor,
           ),
 
-          // 4. Export and Share
+          // 4. Set / Edit Reminder
+          _buildMenuItem(
+            icon: Icon(
+              hasReminder
+                  ? Icons.notifications_active_rounded
+                  : Icons.notifications_none_rounded,
+              size: 16,
+              color: hasReminder
+                  ? (isDark
+                      ? const Color(0xFFFF9500)
+                      : const Color(0xFFD97706))
+                  : iconColor,
+            ),
+            label: hasReminder ? 'Reminder Set' : 'Set Reminder',
+            onTap: onReminderTap,
+            hasBottomDivider: true,
+            textColor: primaryTextColor,
+            dividerColor: dividerColor,
+          ),
+
+          // 5. Export and Share
           _buildMenuItem(
             icon: Icon(
               Icons.share_rounded,
@@ -193,7 +217,7 @@ class NoteEditorOptionsPopup extends StatelessWidget {
             dividerColor: dividerColor,
           ),
 
-          // 5. Delete Note
+          // 6. Delete Note
           _buildMenuItem(
             icon: SvgPicture.asset(
               'assets/icons/trash.svg',

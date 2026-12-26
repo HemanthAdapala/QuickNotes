@@ -35,7 +35,7 @@ void main() {
                     leftChild: const Icon(Icons.arrow_back),
                     isExpanded: true,
                     expandedWidth: 192.0,
-                    expandedHeight: 250.0,
+                    expandedHeight: 300.0,
                     expandedChild: NoteEditorOptionsPopup(
                       isPinned: false,
                       isFavorite: false,
@@ -112,7 +112,7 @@ void main() {
     });
 
     testWidgets(
-        'NoteEditorScreen complete 192x44 pill morphs into 192x250 options popup and preserves individual controls in collapsed state',
+        'NoteEditorScreen complete 192x44 pill morphs into 192x300 options popup and preserves individual controls in collapsed state',
         (WidgetTester tester) async {
       bool undoTapped = false;
       bool redoTapped = false;
@@ -168,7 +168,7 @@ void main() {
                     isExpanded: expanded,
                     rightWidth: 192.0,
                     expandedWidth: 192.0,
-                    expandedHeight: 250.0,
+                    expandedHeight: 300.0,
                     expandedChild: NoteEditorOptionsPopup(
                       isPinned: false,
                       isFavorite: false,
@@ -234,7 +234,7 @@ void main() {
       await tester.pumpAndSettle();
       final Size expandedSize = tester.getSize(find.byType(BottomBarGlassSurface).last);
       expect(expandedSize.width, closeTo(192.0, 0.5));
-      expect(expandedSize.height, closeTo(250.0, 0.5));
+      expect(expandedSize.height, closeTo(300.0, 0.5));
 
       // Options popup items are mounted and visible
       expect(find.text('Pin Note'), findsOneWidget);
